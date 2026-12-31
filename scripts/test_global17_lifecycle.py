@@ -350,3 +350,32 @@ int main(void) {
 }
 """)
 print('PASS GPS device publication failures and repeated cleanup on both node types')
+
+# Compare the two real sensor tables against the board, including the clock
+# selector, which can differ even when all ELF imports are identical.
+front, = (SENSOR / 'common/turnerov08f10front_mipi_raw').glob('*_Sensor.c')
+header = (SENSOR / 'adaptor-subdrv.h').read_text()
+start = header.index('enum {\n\tHW_ID_AVDD = 0')
+defs = header[start:header.index('\n};', start) + 3]
+defs += header[header.index('enum MCLK_SRC_TYPE'):header.index('struct u32_min_max')]
+src = front.read_text()
+entry = src[src.index('const struct subdrv_entry turnerov08f10front_mipi_raw_entry'):]
+assert '.aov_pw_seq = aov_pw_seq,' in entry and '.aov_pw_seq_cnt = ARRAY_SIZE(aov_pw_seq)' in entry
+assert '.start_exposure_offset = 1293666,' in src
+run(defs, function(front, 'static struct subdrv_pw_seq_entry pw_seq[]') + ';',
+    function(front, 'static struct subdrv_pw_seq_entry aov_pw_seq[]') + ';',
+    r"""
+int main(void) {
+    const int reference[][4] = {
+        {2,1800000,1800000,1000}, {11,0,0,1000}, {5,3200000,3200000,6000},
+        {1,1450000,1450000,1000}, {0,2800000,2800000,1000}, {15,1200000,1200000,6000},
+        {11,1,0,1000}, {12,24,0,0}, {13,6,0,6000}
+    };
+    assert(sizeof(pw_seq) == sizeof(reference) && sizeof(aov_pw_seq) == sizeof(reference));
+    assert(!memcmp(pw_seq, reference, sizeof(reference)));
+    assert(aov_pw_seq[7].val.para2 == 1);
+    aov_pw_seq[7].val.para2 = 0;
+    assert(!memcmp(aov_pw_seq, reference, sizeof(reference)));
+}
+""")
+print('PASS OV08F10 normal and low-power clock tables')

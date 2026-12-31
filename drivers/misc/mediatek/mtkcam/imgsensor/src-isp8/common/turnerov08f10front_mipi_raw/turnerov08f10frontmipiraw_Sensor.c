@@ -653,7 +653,7 @@ static struct subdrv_static_ctx static_ctx = {
 	.frame_length_max = 0x3fffff,
 	.ae_effective_frame = 3,
 	.frame_time_delay_frame = 2,
-	.start_exposure_offset = 153800,
+	.start_exposure_offset = 1293666,
 
 	.pdaf_type = PDAF_SUPPORT_NA,
 	.hdr_type = HDR_SUPPORT_NA,
@@ -724,16 +724,29 @@ static struct subdrv_ops ops = {
 	.vsync_notify = front_vsync_notify,
 };
 
+/* turner sensor1@11 has one clock named mclk for both modes. */
 static struct subdrv_pw_seq_entry pw_seq[] = {
 	{HW_ID_DOVDD, {1800000, 1800000}, 1000},
 	{HW_ID_RST, {0}, 1000},
-	{HW_ID_AVDD1, {3200000, 3200000}, 6000},//vbb Update DOVDD after AVDD
-	{HW_ID_DVDD, {1450000, 1450000}, 1000},//dvdd vcam ldo
+	{HW_ID_AVDD1, {3200000, 3200000}, 6000},
+	{HW_ID_DVDD, {1450000, 1450000}, 1000},
 	{HW_ID_AVDD, {2800000, 2800000}, 1000},
 	{HW_ID_DVDD1, {1200000, 1200000}, 6000},
 	{HW_ID_RST, {1}, 1000},
-	{HW_ID_MCLK1, {24}, 0},
-	{HW_ID_MCLK1_DRIVING_CURRENT, {6}, 6000},
+	{HW_ID_MCLK, {24}, 0},
+	{HW_ID_MCLK_DRIVING_CURRENT, {6}, 6000},
+};
+
+static struct subdrv_pw_seq_entry aov_pw_seq[] = {
+	{HW_ID_DOVDD, {1800000, 1800000}, 1000},
+	{HW_ID_RST, {0}, 1000},
+	{HW_ID_AVDD1, {3200000, 3200000}, 6000},
+	{HW_ID_DVDD, {1450000, 1450000}, 1000},
+	{HW_ID_AVDD, {2800000, 2800000}, 1000},
+	{HW_ID_DVDD1, {1200000, 1200000}, 6000},
+	{HW_ID_RST, {1}, 1000},
+	{HW_ID_MCLK, {24, MCLK_ULPOSC}, 0},
+	{HW_ID_MCLK_DRIVING_CURRENT, {6}, 6000},
 };
 
 const struct subdrv_entry turnerov08f10front_mipi_raw_entry = {
@@ -741,6 +754,8 @@ const struct subdrv_entry turnerov08f10front_mipi_raw_entry = {
 	.id = TURNEROV08F10FRONT_SENSOR_ID,
 	.pw_seq = pw_seq,
 	.pw_seq_cnt = ARRAY_SIZE(pw_seq),
+	.aov_pw_seq = aov_pw_seq,
+	.aov_pw_seq_cnt = ARRAY_SIZE(aov_pw_seq),
 	.ops = &ops,
 };
 

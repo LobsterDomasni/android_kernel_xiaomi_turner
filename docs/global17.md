@@ -1,24 +1,14 @@
-# Global 17 test record
+# Global 17 compatibility
 
-Target hardware is a single turner tablet on OS4.0.3.0.XAOMIXM. The device had an unlocked bootloader and verity disabled. No locked-bootloader support is claimed.
+I use `OS4.0.3.0.XAOMIXM` on the Xiaomi Pad Mini as the Global 17 reference. This build requires an unlocked bootloader. My reference setup has verity disabled.
 
-## Device observations
+The mixed build uses 123 rebuilt vendor_boot modules and eight rebuilt vendor_dlkm modules. The latter include the touch pair, Bluetooth UART, GPS, common audio and the three ISP8 camera modules. The remaining vendor modules come from the matching firmware. Android exposes network location on this model. Loading the GPS module does not establish satellite positioning support.
 
-| Test | Result |
-| --- | --- |
-| Boot | 564 modules Live, including both touch drivers. The set stayed the same across the short test window. |
-| Touch | The owner confirmed touch, wake and pen input. Three additional screen cycles resumed touch interrupts. Pen pressure and tilt still need testing. |
-| CPU and GPU | 24 arithmetic checks across eight cores passed. The factory Mali driver rendered 128 offscreen frames of 256 × 256 pixels with exact readback. |
-| Memory | Verified 512 MiB after process-scoped pageout with factory zram and rebuilt zsmalloc. This does not cover Xiaomi storage writeback. |
-| Storage and USB | 81 MiB in each direction through ADB with matching SHA-256 after a local copy and fsync. |
-| Network | HTTP 204 over Wi-Fi. ICMP checks to two local targets received no replies. |
-| Power | Screen-off worked. No system suspend was observed over 70 seconds on USB. Repeat unplugged and compare with stock. |
-
-Camera, audio and Bluetooth were enumerated. Capture, playback and accessory testing remain open. No long-term power or thermal qualification has been performed.
+Keep `imgsensor_isp8` and `imgsensor-glue_isp8` together. The factory glue exports a different symbol version for `query_external_subdrv_entry_isp8`. The front OV08F10 on `sensor1@11` uses `mclk` for both power sequences. Selecting `mclk1` prevents this sensor from registering even if all symbol checks pass.
 
 ## Reading the module comparison
 
-The reference consists of [966 consumer and provider pairs](../configs/turner_global17_imports.tsv) observed on the running mixed system. The check joins each consumer's imports to the provider's exports by symbol name and CRC. When two partitions contain the same module name, either copy can account for a symbol. File counts include duplicates.
+The reference consists of [966 consumer and provider pairs](../configs/turner_global17_imports.tsv) observed on the original mixed Global 17 reference. The check joins each consumer's imports to the provider's exports by symbol name and CRC. When two partitions contain the same module name, either copy can account for a symbol. File counts include duplicates.
 
 | Offline check | Initial candidate | Revised candidate |
 | --- | ---: | ---: |
@@ -48,7 +38,7 @@ A second comparison uses `llvm-nm -u` on each of the 58 rebuilt files and its co
 
 The Global 17 GPS port uses a shared device wake source, per-channel locking and a 500 ms wake window after failed opens. The diagnostic open delay defaults to zero. Audio uses the modular ADSP flag. The camera changes use virtual allocations for the two large HCP objects and the sensor context.
 
-`scripts/test_global17_lifecycle.py` runs selected production functions against host doubles with address and undefined behavior sanitizers. It checks GPS input sizes, overlapping wake references and interrupted opens, failure cleanup for both GPS node types, 11 HCP initialization failures, and delayed exposure work during removal. These tests simulate callback ordering. They do not measure actual races, power consumption or device operation. Hardware checks remain open for GPS after suspend, camera preview and streaming on both sensors, Bluetooth pairing, and simultaneous audio playback and capture.
+`scripts/test_global17_lifecycle.py` runs selected production functions against host doubles with address and undefined behavior sanitizers. It checks GPS input sizes, overlapping wake references and interrupted opens, failure cleanup for both GPS node types, 11 HCP initialization failures, and delayed exposure work during removal. These tests simulate callback ordering. They do not measure actual races, power consumption or device operation. Long-term suspend, video recording, audio quality and simultaneous playback and capture remain unverified.
 
 To generate this report from the two reference directories and the offline output, run the following command after the rebuild.
 

@@ -1,23 +1,14 @@
 # Xiaomi Pad Mini / Redmi K Pad · turner
 
-**Experimental kernel sources for MT6991** · Linux 6.6.118 · Android 15 GKI on Android 17 userspace
+**Reconstructed Xiaomi kernel sources for MT6991** · Linux 6.6.118 · Android 15 GKI
 
-This community project brings up the AOSP common kernel and vendor drivers for Xiaomi's `turner` tablet. The repository contains the pinned GKI manifest, configuration, device trees, vendor source ports, build scripts and host tests. It fetches the AOSP base separately. No flashable images or stock kernel modules are distributed here.
+I’m rebuilding the kernel and vendor drivers for Xiaomi’s `turner` tablets to give custom kernel and ROM developers a source tree that stays close to the factory software. The tree combines a [pinned AOSP kernel](manifest/gki_pin.xml), MediaTek and Xiaomi driver sources, reconstructed components, device trees and build tools. [Source references](docs/sources.md)
 
-> [!WARNING]
-> Development preview for kernel developers. The tested tablet combined locally built and factory modules. The larger source build still needs hardware validation. No other region or Android version has been validated with this combination.
+## Status
 
-## What works on the test tablet
+I’ve tested a mixed build on the Xiaomi Pad Mini running Global `OS4.0.3.0.XAOMIXM` (Android 17). It boots with the custom kernel and rebuilt drivers for touch, both cameras, Bluetooth and common audio. Some factory modules are still required. China firmware validation is pending.
 
-The reference system was Global `OS4.0.3.0.XAOMIXM` on an unlocked tablet. Android booted and rebooted with a custom GKI. The owner confirmed touch after screen-off and stylus input. Short tests covered all eight CPU cores, GPU rendering, swap data integrity, Wi-Fi and ADB file transfers.
-
-| Configuration | Evidence |
-| --- | --- |
-| Running configuration | 123 rebuilt vendor_boot files and two rebuilt vendor_dlkm touch drivers. The other 414 vendor files matched the factory set. |
-| Extended candidate | The [Global 17 profile](configs/turner_global17.tsv) rebuilt 58 modules against a prepared GKI. All 35,029 checked imports across 618 files resolved with matching CRCs offline. |
-| Observed provider links | The candidate retains all 966 links observed on the mixed system. Five unregister imports remain absent in two resident modules. Five of the 58 rebuilt modules have [different import lists](docs/global17-import-names.tsv) when kernel calls are included. [Results and build instructions](docs/global17.md#offline-rebuild). |
-
-[Testing notes and limitations](docs/global17.md) · [Source references](docs/sources.md) · [Device trees](dts/README.md)
+This is a development preview. The [extended build profile](docs/global17.md#offline-rebuild) has only been checked offline as a complete set. The repository fetches the AOSP base separately and does not distribute flashable images or factory modules.
 
 ## Run the host tests
 
