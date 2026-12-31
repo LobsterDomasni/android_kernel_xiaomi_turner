@@ -1,0 +1,2 @@
+obj-m := mi_reclaim.o
+ccflags-y += -Werror

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src) \
+	-I$(src)/mt-plat \
+	-I$(src)/base/include \
+	-I$(src)/fbt/include \
+	-I$(src)/fstb \
+	-I$(src)/composer/include \
+	-I$(TURNER_ROOT)/aosp-gki/common/kernel \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/performance/perf_ioctl \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/performance/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/performance/powerhal_cpu_ctrl \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/cache-auditor/cpuqos_v3 \
+	-I$(TURNER_ROOT)/drivers/gpu/drm/mediatek/mediatek_v2 \
+	-I$(TURNER_ROOT)/drivers/gpu/mediatek/ged/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/sched \
+	-I$(TURNER_ROOT)/drivers/thermal/mediatek \
+	-include $(TURNER_ROOT)/include/soc/mediatek/smi.h \
+	-include $(TURNER_ROOT)/include/linux/soc/mediatek/mtk_sip_svc.h \
+	-I$(TURNER_ROOT)/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat \
+	-Wno-macro-redefined -Wno-unused-variable -Wno-unused-label -Wno-unused-function \
+	-DCONFIG_DEVICE_MODULES_MTK_SMI=1 \
+	-DCONFIG_DEVICE_MODULES_DRM_MEDIATEK=1 \
+	-DCONFIG_MAX_NR_CPUS=8 \
+	-DCONFIG_MTK_FPSGO_V3=1 \
+	-DCONFIG_MTK_GPU_SUPPORT=1 \
+	-DCONFIG_MTK_GPU_COMMON_DVFS_SUPPORT=1 \
+	-DCONFIG_MTK_CPUFREQ_SUGOV_EXT=1 \
+	-DCONFIG_MTK_GEARLESS_SUPPORT=1 \
+	-DCONFIG_MTK_OPP_CAP_INFO=1 \
+	-DCONFIG_NONLINEAR_FREQ_CTL=1 \
+	-DCONFIG_MTK_EAS=1 \
+	-DCONFIG_MTK_DVFSRC=1 \
+	-DCONFIG_MTK_CM_MGR=1 \
+	-DCONFIG_MTK_PERF_IOCTL_MAGT=1 \
+	-DCONFIG_MTK_SCHEDULER=1 \
+	-DCONFIG_MTK_SCHED_VIP_TASK=1 \
+	-DCONFIG_MTK_SCHED_FAST_LOAD_TRACKING=1 \
+	-DCONFIG_MTK_SCHED_GROUP_AWARE=1 \
+	-DCONFIG_MTK_CPUQOS_V3=1 \
+	-DCONFIG_MTK_CPUQOS_EXT=1 \
+	-DCONFIG_MTK_CORE_PAUSE=1
+
+obj-m += mtk_fpsgo.o
+mtk_fpsgo-objs := \
+	fpsgo_main.o \
+	perfmgr_policy.o \
+	perfmgr_remap.o \
+	perfmgr_freq_limit.o \
+	base/src/fpsgo_base.o \
+	base/src/fpsgo_sysfs.o \
+	base/src/fpsgo_cpu_policy.o \
+	composer/src/fps_composer.o \
+	composer/src/fpsgo_adpf.o \
+	fbt/src/fbt_cpu.o \
+	fbt/src/fbt_cpu_ctrl.o \
+	fbt/src/fbt_cpu_ux.o \
+	fbt/src/xgf.o \
+	fbt/platform/fbt_cpu_platform.o \
+	fbt/src/mini_top.o \
+	fstb/fstb.o

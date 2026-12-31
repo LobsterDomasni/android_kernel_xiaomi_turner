@@ -1,0 +1,13 @@
+ccflags-y += -I$(src)/core -I$(src)/host
+ccflags-y += -I$(TURNER_ROOT)/include -I$(TURNER_ROOT)/drivers/clk/mediatek -I$(TURNER_ROOT)/drivers/misc/mediatek/include -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat -I$(TURNER_ROOT)/drivers/misc/mediatek/blocktag -I$(TURNER_ROOT)/drivers/misc/mediatek/power_throttling -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat -I$(src) -I$(src)/vendor
+ccflags-y += -I$(TURNER_ROOT)/aosp-gki/common/include/ufs -I$(TURNER_ROOT)/aosp-gki/common/include/scsi -I$(TURNER_ROOT)/aosp-gki/common/drivers/ufs -I$(TURNER_ROOT)/aosp-gki/common/drivers/ufs/core -I$(TURNER_ROOT)/aosp-gki/common/drivers/ufs/host -I$(TURNER_ROOT)/aosp-gki/common/drivers/devfreq -I$(TURNER_ROOT)/aosp-gki/common/drivers/scsi -I$(TURNER_ROOT)/aosp-gki/common/kernel -I$(TURNER_ROOT)/aosp-gki/common/block
+ccflags-y += -DCONFIG_DEVICE_MODULES_SCSI_UFS_MEDIATEK=1 -DCONFIG_MTK_BLOCK_IO_TRACER=1 -DCONFIG_RPMB=1 -DCONFIG_MTK_AEE_FEATURE=1 -DCONFIG_MTK_AEE_IPANIC=1 -DCONFIG_SCSI_UFS_MEDIATEK_DBG=1 -DCONFIG_DEVICE_MODULES_MMC_MTK_PRO=1
+ccflags-y += -I$(src) -I$(src)/mi_ufs/core -DCONFIG_MI_ERROR_STATE=1
+obj-m += ufs-mediatek-mod-ise.o
+ufs-mediatek-mod-ise-y := core/ufshcd.o core/ufs-sysfs.o core/ufs-mcq.o host/ufshcd-pltfrm.o core/ufs_bsg.o core/ufshcd-crypto.o ufs-mediatek.o ufs-mediatek-sysfs.o ufs-mediatek-mimic.o ufs-mediatek-mbrain.o ufs-mediatek-btag.o ufs-mediatek-rpmb.o ufs-mediatek-ise.o
+
+ufs-mediatek-mod-ise-y += core/ufs-debugfs.o
+
+CFLAGS_ufs-mediatek-ise.o += -DCONFIG_MTK_ISE_MBOX=1 -DCONFIG_MTK_ISE_LPM_SUPPORT=1
+CFLAGS_core/ufshcd.o += -DCONFIG_MIEV=1
+ufs-mediatek-mod-ise-y += mi_ufs/feature/cld/hid.o mi_ufs/feature/cld/kioxia_cld.o mi_ufs/feature/cld/micron_cld.o mi_ufs/feature/cld/samsung_cld.o mi_ufs/feature/cld/skhynixcld.o mi_ufs/feature/cld/ufscld.o mi_ufs/feature/cld/ufscld_sysfs.o mi_ufs/feature/cld/ymtc_cld.o

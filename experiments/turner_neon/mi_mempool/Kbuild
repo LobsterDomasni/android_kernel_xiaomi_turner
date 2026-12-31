@@ -1,0 +1,2 @@
+obj-m += mi_mempool.o
+mi_mempool-y := mi_mempool_main.o mte_clear.o

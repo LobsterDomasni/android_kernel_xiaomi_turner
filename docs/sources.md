@@ -1,0 +1,14 @@
+# Source references
+
+The Android common kernel is pinned in [gki_pin.xml](../manifest/gki_pin.xml). Its kernel license texts are included in this repository. Drivers retain their upstream notices. The device trees were reconstructed from device firmware as described in the [DTS notes](../dts/README.md).
+
+The following public checkouts were used for research and source porting. This list records revision references, not a per-file provenance audit. See also the [MiCode research notes](micode-donors.md).
+
+- [micode_mtk_dali at fe0fa7ff68a2](https://github.com/MiCode/MTK_kernel_modules/tree/fe0fa7ff68a2de0dec7ce1a04f5db6f07fd4a3b9)
+- [micode_mtk_dev_dash at 9c6256406e2a](https://github.com/MiCode/MTK_kernel_device_modules/tree/9c6256406e2afb9c316fe3be05a66c1eaa88d900)
+- [micode_mtk_dev_goya at 9d0b78972cd4](https://github.com/MiCode/MTK_kernel_device_modules/tree/9d0b78972cd4644b744c95e4aefba472e60c56a6)
+- [micode_mtk_dev_klee at b9d51e845272](https://github.com/MiCode/MTK_kernel_device_modules/tree/b9d51e845272ec001a1312a89881bf88c660ea95)
+- [micode_mtk_dev_warhol at 85bb70a30503](https://github.com/MiCode/MTK_kernel_device_modules/tree/85bb70a30503a339473d3583498cdee05e743ca3)
+- [micode_mtk_mod_goya at 40bbe0153d77](https://github.com/MiCode/MTK_kernel_modules/tree/40bbe0153d775dc79aad2911785a143f233d190a)
+- [oneplus_mt6991 at 76d6e1e5b8de](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_mt6991/tree/76d6e1e5b8deb0bcd00355d7a9e68638a501d8bc)
+- [oppo_mt6991 at de3b97228398](https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_mt6991/tree/de3b972283986d7e9e93ff2e2568dd70cee70136)

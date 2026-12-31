@@ -1,0 +1,5 @@
+obj-m += nt36536e_touch_turner.o
+nt36536e_touch_turner-y := nt36xxx.o nt36xxx_fw_update.o nt36xxx_ext_proc.o nt36xxx_mp_ctrlram.o
+ccflags-y += -I$(src)
+ccflags-y += -I$(src)/include
+ccflags-y += -DTOUCH_THP_SUPPORT -DTOUCH_IS_TDDI -DTOUCH_STYLUS_SUPPORT -DCONFIG_MIEV=1

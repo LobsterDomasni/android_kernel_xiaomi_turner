@@ -1,0 +1,1439 @@
+--- a/bootmonitor/bm_device.c
++++ b/bootmonitor/bm_device.c
+@@ -304,7 +304,7 @@
+ 	} else {
+ 		event_count = event - 1;
+ 	}
+-	if (event_count >= BOITFAIL_MAX) {
++	if (event_count >= BOITFAIL_MAX || event_count >= ARRAY_SIZE(error_init_type_table)) {
+ 		MTN_PRINT_ERR("%s-%d:event_count too large\n", __func__, __LINE__);
+ 		return err;
+ 	}
+@@ -359,7 +359,7 @@
+ 	}
+ 
+ 	/*update error_header*/
+-	err = _partition_bm_read(bdev, black_box_log_table_header.boot_content_offset + error_type_header.header_size + INIT_INDEX * HEADER_SIZE_4K,
++	err = _partition_bm_read(bdev, black_box_log_table_header.boot_content_offset + error_type_header.header_size + (INIT_INDEX + event_count) * HEADER_SIZE_4K,
+ 	                        sizeof(struct log_error_header), &error_header);
+ 	if (err != 0) {
+ 		MTN_PRINT_ERR("%s-%d:_partition_bm_read faild\n", __func__, __LINE__);
+@@ -376,7 +376,7 @@
+ 	strncpy(error_header.error_record, bm_boot_events[bm_event_counts].name, sizeof(error_header.error_record) - 1);
+ 	error_header.error_record[sizeof(error_header.error_record) - 1] = '\0';
+ 	printerrorheader();
+-	err = partition_bm_write(black_box_log_table_header.boot_content_offset + error_type_header.header_size + (INIT_INDEX + event_count)* HEADER_SIZE_4K,
++	err = partition_bm_write(black_box_log_table_header.boot_content_offset + error_type_header.header_size + (INIT_INDEX + event_count) * HEADER_SIZE_4K,
+                             sizeof(struct log_error_header), &error_header);
+ 	if (err != 0) {
+ 		MTN_PRINT_ERR("%s-%d:partition_bm_write fail\n", __func__, __LINE__);
+--- a/bootmonitor/boot_monitor.c
++++ b/bootmonitor/boot_monitor.c
+@@ -49,7 +49,7 @@
+ 		sync_blockdev(bdev);
+ 		mutex_destroy(&write_bm_mutex);
+ 		invalidate_mapping_pages(bdev->bd_inode->i_mapping, 0, -1);
+-		blkdev_put(bdev, NULL);
++		blkdev_put(bdev, THIS_MODULE);
+ 		MTN_PRINT_ERR("%s-%d:invalidate_mapping_pages end\n", __func__, __LINE__);
+ 	}
+ 	if (bm_write_buffer) {
+@@ -63,7 +63,7 @@
+ 	/*release netlink*/
+ 	//bm_netlink_exit();
+ 	platform_driver_unregister(&boot_monitor_driver);
+-	monitor_main = NULL;
++
+ 	MTN_PRINT_END();
+ 	return;
+ }
+@@ -157,6 +157,10 @@
+ 			MTN_PRINT_INFO("counts = bm_boot_events[%d].warntime = %d\n", bm_event_counts, bm_boot_events[bm_event_counts].warntime);
+ 			for(k = 0; k < counts; k ++) {
+ 				set_current_state(TASK_INTERRUPTIBLE);
++				if (kthread_should_stop()) {
++					__set_current_state(TASK_RUNNING);
++					goto stopped;
++				}
+ 				ret = find_event(bm_event_counts);
+ 				/*wait 1s*/
+ 				if(!ret && k != (counts - 1)) {
+@@ -201,6 +205,8 @@
+ 		MTN_PRINT_END();
+ 		return 0;
+ 	}
++stopped:
++	exit_boot_monitor(cxt);
+ 	MTN_PRINT_END();
+ 	return 0;
+ }
+@@ -254,96 +260,55 @@
+ 	struct bootmonitor_context *cxt;
+ 
+ 	cxt = &boot_cxt;
+-	/*check blackbox partition version_change*/
+-	if (blackbox != BLACKBOX_VERSION) {
+-		MTN_PRINT_ERR("%s-%d:blackbox  is %d, BLACKBOX_VERSION is %d, no bootfail partition\n", __func__, blackbox, BLACKBOX_VERSION, __LINE__);
+-	}
+-	/*boot boot mode is normal?*/
+-	result = strcmp(BOOT_MODE_NORMAL, bm_boot_mode);
+-	if (result != 0) {
+-		MTN_PRINT_ERR("%s-%d:boot BOOT_MODE_NORMAL is %s,no need boot monitor\n", __func__, __LINE__, bm_boot_mode);
+-	}
+-	/*buffer for kmsg and pmsg*/
++	/* Keep the module inert on unsupported layouts and non-normal boots. */
++	if (blackbox != BLACKBOX_VERSION || strcmp(BOOT_MODE_NORMAL, bm_boot_mode))
++		return 0;
++
+ 	bm_write_buffer = vzalloc(PARTITION_KMSG_SIZE - HEADER_SIZE_4K);
+-	if (!bm_write_buffer) {
+-		MTN_PRINT_ERR("%s-%d:bm_write_buffer vzalloc fail\n", __func__, __LINE__);
+-		return 0;
+-	}
++	if (!bm_write_buffer)
++		return -ENOMEM;
+ 	cxt->oops_buf = vzalloc(PARTITION_PMSG_SIZE + BOOT_MONITOR_HEADER_SIZE);
+ 	if (!cxt->oops_buf) {
+-		MTN_PRINT_ERR("%s-%d:cxt->oops_buf vzalloc fail\n", __func__, __LINE__);
+-		if (bm_write_buffer)
+-			vfree(bm_write_buffer);
+-		return 0;
+-	}
+-	MTN_PRINT_INFO("cxt->oops_buf is 0x%p\n", cxt->oops_buf);
+-	MTN_PRINT_INFO("bootprof_lock is 0x%p\n", &bootprof_lock);
+-
+-	/*init netlink*/
+-	//bm_netlink_init();
+-
+-	/*get platform_driver from device tree*/
+-	platform_driver_register(&boot_monitor_driver);
+-
+-	/*creat /proc/boot_monitor */
++		vfree(bm_write_buffer);
++		return -ENOMEM;
++	}
++
++	result = platform_driver_register(&boot_monitor_driver);
++	if (result)
++		goto free_buffers;
+ 	bootmonitor_entry = proc_create("boot_monitor", 0664, NULL, &boot_monitor_fops);
+ 	if (!bootmonitor_entry) {
+-		if (bm_write_buffer)
+-			vfree(bm_write_buffer);
+-		if (cxt->oops_buf)
+-			vfree(cxt->oops_buf);
+-		MTN_PRINT_ERR("%s-%d:fail to create file node\n", __func__, __LINE__);
+-		return 0;
+-	}
+-
+-	monitor_main = kthread_run(monitor_main_thread_body, NULL, "monitor_main");
+-	if (!monitor_main) {
+-		if (bm_write_buffer)
+-			vfree(bm_write_buffer);
+-		if (cxt->oops_buf)
+-			vfree(cxt->oops_buf);
+-		if (bootmonitor_entry)
+-			proc_remove(bootmonitor_entry);
+-		MTN_PRINT_ERR("%s-%d:create thread monitor_main\n", __func__, __LINE__);
+-		return 0;
+-	}
+-	MTN_PRINT_END();
++		result = -ENOMEM;
++		goto unregister;
++	}
++	monitor_main = kthread_create(monitor_main_thread_body, NULL, "monitor_main");
++	if (IS_ERR(monitor_main)) {
++		result = PTR_ERR(monitor_main);
++		proc_remove(bootmonitor_entry);
++		goto unregister;
++	}
++	/* The thread can complete before module_exit. Retain its task until stop. */
++	get_task_struct(monitor_main);
++	wake_up_process(monitor_main);
+ 	return 0;
++
++unregister:
++	platform_driver_unregister(&boot_monitor_driver);
++free_buffers:
++	vfree(cxt->oops_buf);
++	vfree(bm_write_buffer);
++	return result;
+ }
+ 
+ static void __exit boot_monitor_exit(void)
+ {
+-	struct bootmonitor_context *cxt;
+-
+-	cxt = &boot_cxt;
+-	/*add bdev == NULL ,because bdev no init*/
+-	if (IS_ERR(bdev) || bdev == NULL) {
+-		MTN_PRINT_ERR("%s-%d:bdev no\n", __func__, __LINE__);
+-	} else {
+-		sync_blockdev(bdev);
+-		invalidate_mapping_pages(bdev->bd_inode->i_mapping, 0, -1);
+-		blkdev_put(bdev, NULL);
+-		MTN_PRINT_ERR("invalidate_mapping_pages end\n");
+-	}
+-	mutex_destroy(&write_bm_mutex);
+-	if (bm_write_buffer) {
+-		MTN_PRINT_ERR("%s-%d:bm_write_buffer is %p\n", __func__, __LINE__, bm_write_buffer);
+-		vfree(bm_write_buffer);
+-	}
+-	if (cxt->oops_buf) {
+-		MTN_PRINT_ERR("%s-%d:cxt->oops_buf is %p\n", __func__, __LINE__, cxt->oops_buf);
+-		vfree(cxt->oops_buf);
+-	}
+-	if (bootmonitor_entry){
+-		MTN_PRINT_INFO("%s-%d:bootmonitor_entry release\n", __func__, __LINE__);
+-		proc_remove(bootmonitor_entry);
+-	}
+-	if (monitor_main != NULL) {
+-		MTN_PRINT_ERR("kthread_stop monitor_main\n");
+-		platform_driver_unregister(&boot_monitor_driver);
+-		kthread_stop(monitor_main);
+-	}
+-	MTN_PRINT_ERR("exit monitor_main\n");
++	if (!monitor_main)
++		return;
++	proc_remove(bootmonitor_entry);
++	/* A stop before the first schedule skips the thread body entirely. */
++	if (kthread_stop(monitor_main) == -EINTR)
++		exit_boot_monitor(&boot_cxt);
++	put_task_struct(monitor_main);
+ }
+ 
+ module_init(boot_monitor_init);
+--- a/cpq/cpq.c
++++ b/cpq/cpq.c
+@@ -196,7 +196,7 @@
+ 	unsigned int level = (unsigned long)req->elv.priv[1];
+ 	struct cpq_per_prio *per_prio;
+ 
+-	BUG_ON(level >= CPQ_LEVEL_NR + 1);
++	BUG_ON(level >= CPQ_LEVEL_NR);
+ 	if (type == ELEVATOR_FRONT_MERGE) {
+ 		per_prio = &cd->per_prio[level];
+ 		cpq_del_rq_rb(per_prio, req);
+@@ -211,7 +211,7 @@
+ 	unsigned int next_level = (unsigned long)next->elv.priv[1];
+ 	struct cpq_per_prio *per_prio;
+ 
+-	BUG_ON(next_level >= CPQ_LEVEL_NR + 1);
++	BUG_ON(next_level >= CPQ_LEVEL_NR);
+ 	per_prio = &cd->per_prio[next_level];
+ 	per_prio->stats.merged++;
+ 
+@@ -251,7 +251,7 @@
+ 		goto done;
+ 	}
+ 
+-	BUG_ON(cd->last_dir >= CPQ_DIR_COUNT + 1);
++	BUG_ON(cd->last_dir >= CPQ_DIR_COUNT);
+ 	rq = cpq_fifo_request(per_prio, cd->last_dir);
+ 	if (rq && cd->batching < cd->fifo_batch)
+ 		goto dispatch_find_request;
+@@ -574,7 +574,7 @@
+ 		data_dir = rq_data_dir(rq);
+ 		level = cpq_classify_rq(rq);
+ 		rq->elv.priv[1] = (void *)(unsigned long)level;
+-		BUG_ON(level >= CPQ_LEVEL_NR + 1);
++		BUG_ON(level >= CPQ_LEVEL_NR);
+ 
+ 		per_prio = &cd->per_prio[level];
+ 		if (rq->elv.priv[0] != per_prio) {
+@@ -690,7 +690,7 @@
+ 
+ 	if (ret < 0)
+ 		return ret;
+-	cd->async_depth = val > 1 ? val : 1;
++	cd->async_depth = min_t(u32, max(val, 1), cd->q->nr_requests);
+ 	return count;
+ }
+ 
+@@ -1016,7 +1016,7 @@
+ 			goto out_exit;
+ 		}
+ 
+-		if (dev_val > CPQ_LEVEL_NR) {
++		if (dev_val >= CPQ_LEVEL_NR && strcmp(strim(ctx.body), "default")) {
+ 			ret = -ERANGE;
+ 			goto out_exit;
+ 		}
+@@ -1024,7 +1024,7 @@
+ 		cpqg = blkg_to_cpqg(ctx.blkg);
+ 		cpqg->dev_level = dev_val;
+ 		cpqg->level = (dev_val == CPQ_LEVEL_NR) ?
+-			      (u16)cpqg->level : (u16)dev_val;
++			      (u16)blkcg_to_cpq(blkcg)->level : (u16)dev_val;
+ 		blkg_conf_exit(&ctx);
+ 		return nbytes;
+ 
+--- a/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c
++++ b/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c
+@@ -191,9 +191,6 @@
+ {
+ 	s64 delta_ns;
+ 
+-	if (oem_should_update_freq(sg_policy->policy, time))
+-		return true;
+-
+ 	delta_ns = time - sg_policy->last_freq_update_time;
+ 
+ 	if (next_freq > sg_policy->next_freq &&
+--- a/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c
++++ b/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c
+@@ -39,7 +39,7 @@
+ 
+ static void __iomem *l3ctl_sram_base_addr;
+ #if IS_ENABLED(CONFIG_MTK_OPP_CAP_INFO)
+-static struct resource *csram_res;
++static resource_size_t csram_start;
+ static struct cpumask *pd_cpumask;
+ static int *cpu2cluster_id;
+ #if IS_ENABLED(CONFIG_MTK_GEARLESS_SUPPORT)
+@@ -2004,6 +2004,7 @@
+ {
+ 	struct device_node *dvfs_node;
+ 	struct platform_device *pdev_temp;
++	struct resource *csram_res;
+ 
+ 	dvfs_node = of_find_node_by_name(NULL, "cpuhvfs");
+ 	if (dvfs_node == NULL) {
+@@ -2012,6 +2013,7 @@
+ 	}
+ 
+ 	pdev_temp = of_find_device_by_node(dvfs_node);
++	of_node_put(dvfs_node);
+ 	if (pdev_temp == NULL) {
+ 		pr_info("failed to find pdev @ %s\n", __func__);
+ 		return -EINVAL;
+@@ -2020,10 +2022,13 @@
+ 	csram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 1);
+ 
+ 	if (!csram_res) {
++		put_device(&pdev_temp->dev);
+ 		pr_info("%s can't get resource\n", __func__);
+ 		return -ENODEV;
+ 	}
+ 
++	csram_start = csram_res->start;
++	put_device(&pdev_temp->dev);
+ 	return 0;
+ }
+ 
+@@ -2031,7 +2036,7 @@
+ {
+ #if IS_ENABLED(CONFIG_MTK_GEARLESS_SUPPORT)
+ 	sram_base_addr_freq_scaling =
+-		ioremap(csram_res->start + REG_FREQ_SCALING, LUT_ROW_SIZE);
++		ioremap(csram_start + REG_FREQ_SCALING, LUT_ROW_SIZE);
+ 	if (!sram_base_addr_freq_scaling) {
+ 		pr_info("Remap sram_base_addr_freq_scaling failed!\n");
+ 		return -EIO;
+@@ -2052,17 +2057,12 @@
+ {
+ 	int ret;
+ 
++	/* Legacy chips without cpuhvfs cannot use its feature register. */
+ 	ret = init_sram_mapping();
+-	if (ret) {
+-		pr_info("init_sram_mapping fail, return=%d\n", ret);
+-		// should not return, because legacy chip dont have cpuhvfs node
+-		// return ret;
+-	}
+-
+-	ret = init_feature_status();
+-	if (ret) {
+-		pr_info("init_feature_status fail, return=%d\n", ret);
+-		return ret;
++	if (!ret) {
++		ret = init_feature_status();
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	ret = init_pd_topology();
+@@ -2136,6 +2136,8 @@
+ 			false, DPT_CALL_MTK_ARCH_SET_FREQ_SCALE_GEARLESS);
+ 		max_cap = pd_X2Y(policy->cpu, policy->cpuinfo.max_freq, FREQ, CAP,
+ 			false, DPT_CALL_MTK_ARCH_SET_FREQ_SCALE_GEARLESS);
++		if (!max_cap)
++			return;
+ 		for_each_cpu(i, policy->related_cpus)
+ 			per_cpu(arch_freq_scale, i) = ((cap << SCHED_CAPACITY_SHIFT) / max_cap);
+ 	}
+--- a/fault_report/fault_report.c
++++ b/fault_report/fault_report.c
+@@ -221,10 +221,23 @@
+ 		return 0;
+ 	}
+ 
++	fault_report_wq = alloc_ordered_workqueue("fault_report_wq",
++						  WQ_MEM_RECLAIM);
++	if (!fault_report_wq) {
++		pr_err("fault_report: failed to create workqueue\n");
++		return -ENOMEM;
++	}
++
++	for (i = 0; i < FAULT_REPORT_RATELIMIT_SLOTS; i++) {
++		ratelimit_entries[i].key[0] = '\0';
++		ratelimit_entries[i].last_jiffies = 0;
++	}
++
+ 	ret = tracepoint_probe_register(tp_f2fs_fault_report,
+ 					get_stack_info, NULL);
+ 	if (ret) {
+ 		pr_err("fault_report: failed to register probe, ret=%d\n", ret);
++		destroy_workqueue(fault_report_wq);
+ 		return ret;
+ 	}
+ 
+@@ -233,24 +246,10 @@
+ 	if (!proc_entry) {
+ 		tracepoint_probe_unregister(tp_f2fs_fault_report,
+ 					    get_stack_info, NULL);
++		tracepoint_synchronize_unregister();
++		destroy_workqueue(fault_report_wq);
+ 		pr_err("fault_report: failed to create proc entry");
+ 		return -ENOMEM;
+-	}
+-
+-	fault_report_wq = alloc_ordered_workqueue("fault_report_wq",
+-						  WQ_MEM_RECLAIM);
+-	if (!fault_report_wq) {
+-		tracepoint_probe_unregister(tp_f2fs_fault_report,
+-					    get_stack_info, NULL);
+-		proc_remove(proc_entry);
+-		proc_entry = NULL;
+-		pr_err("fault_report: failed to create workqueue\n");
+-		return -ENOMEM;
+-	}
+-
+-	for (i = 0; i < FAULT_REPORT_RATELIMIT_SLOTS; i++) {
+-		ratelimit_entries[i].key[0] = '\0';
+-		ratelimit_entries[i].last_jiffies = 0;
+ 	}
+ 
+ 	pr_info("fault_report: module loaded\n");
+@@ -264,16 +263,16 @@
+ 					    get_stack_info, NULL);
+ 	tracepoint_synchronize_unregister();
+ 
++	if (proc_entry) {
++		proc_remove(proc_entry);
++		proc_entry = NULL;
++	}
++
+ 	if (fault_report_wq) {
+ 		flush_workqueue(fault_report_wq);
+ 		destroy_workqueue(fault_report_wq);
+ 		fault_report_wq = NULL;
+ 	}
+-
+-	if (proc_entry) {
+-		proc_remove(proc_entry);
+-		proc_entry = NULL;
+-	}
+ }
+ 
+ module_init(fault_report_init);
+--- a/mi_mempool/mi_mempool_main.c
++++ b/mi_mempool/mi_mempool_main.c
+@@ -1319,14 +1319,11 @@
+ 
+ int __init mi_mempool_init(void)
+ {
++	int ret = -ENOMEM;
+ 	int i = 0;
+ 	struct sysinfo si = {0};
+ 
+ 	pg_mi_mempool = &g_mi_mempool;
+-	pg_mi_mempool->kobj = mi_mempool_sysfs_create();
+-	if (!pg_mi_mempool->kobj)
+-		return -1;
+-
+ 	si_meminfo(&si);
+ 	if (si.totalram > (8UL << (30 - PAGE_SHIFT)))
+ 		high_mark_mb[0] = 90;
+@@ -1354,46 +1351,49 @@
+ 	pg_mi_mempool->direct_reclaim_threshold = -1;
+ 
+ 	if (mi_dynamic_page_pools_create())
+-		return -1;
+-
+-	if (!proc_node_init()) {
+-		mi_mempool_sysfs_destory();
+-		mi_dynamic_page_pools_destory();
+-		pr_err("failed to init proc_node mem_cache.\n");
+-		return -1;
+-	}
++		return -ENOMEM;
++
++	if (!proc_node_init())
++		goto destroy_pools;
+ 
+ 	pg_mi_mempool->refill_worker = kthread_run(mi_mempool_refill_work, NULL, "mi_mempool");
+ 	if (IS_ERR(pg_mi_mempool->refill_worker)) {
+-		free_all_proc_nodes_and_caches();
++		ret = PTR_ERR(pg_mi_mempool->refill_worker);
++		goto free_nodes;
++	}
++
++	pg_mi_mempool->kobj = mi_mempool_sysfs_create();
++	if (!pg_mi_mempool->kobj)
++		goto stop_worker;
++
++	ret = vendor_hook_register();
++	if (ret) {
++		/* Registration unwinds partial hooks, but callbacks may be in flight. */
++		tracepoint_synchronize_unregister();
+ 		mi_mempool_sysfs_destory();
+-		mi_dynamic_page_pools_destory();
+-		pr_err("failed to start mi_mempool thread\n");
+-		return -1;
+-	}
+-
+-	if (vendor_hook_register()) {
+-		free_all_proc_nodes_and_caches();
+-		mi_mempool_sysfs_destory();
+-		mi_dynamic_page_pools_destory();
+-		if (pg_mi_mempool->refill_worker)
+-			kthread_stop(pg_mi_mempool->refill_worker);
+-		return -1;
++		goto stop_worker;
+ 	}
+ 
+ 	pr_info("mi_mempool init ok\n");
+ 	return 0;
++
++stop_worker:
++	kthread_stop(pg_mi_mempool->refill_worker);
++free_nodes:
++	free_all_proc_nodes_and_caches();
++destroy_pools:
++	mi_dynamic_page_pools_destory();
++	return ret;
+ }
+ 
+ void __exit mi_mempool_exit(void)
+ {
+ 	vendor_hook_unregister();
++	tracepoint_synchronize_unregister();
++	mi_mempool_sysfs_destory();
++	kthread_stop(pg_mi_mempool->refill_worker);
+ 	free_all_proc_nodes_and_caches();
+-	mi_mempool_sysfs_destory();
+ 	mi_dynamic_page_pools_destory();
+-
+-	if (pg_mi_mempool->refill_worker)
+-		kthread_stop(pg_mi_mempool->refill_worker);
+ }
+ 
+ module_init(mi_mempool_init);
+--- a/mi_reclaim/mi_reclaim.c
++++ b/mi_reclaim/mi_reclaim.c
+@@ -389,24 +389,32 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&g_reclaim.refill_pool.lock, flags);
++	if (!READ_ONCE(g_reclaim.refill_pool_refill_enable)) {
++		spin_unlock_irqrestore(&g_reclaim.refill_pool.lock, flags);
++		__free_page(page);
++		return;
++	}
+ 	list_add(&page->lru, &g_reclaim.refill_pool.list);
+ 	atomic_inc(&g_reclaim.refill_pool.count);
+ 	mod_node_page_state(&contig_page_data, NR_KERNEL_MISC_RECLAIMABLE, 1);
+ 	spin_unlock_irqrestore(&g_reclaim.refill_pool.lock, flags);
+ }
+ 
+-static noinline void free_pool_add_page(struct page *page)
++static noinline bool free_pool_add_page(struct page *page)
+ {
+ 	unsigned long flags;
+ 
+-	if (!page)
+-		return;
+-
+ 	spin_lock_irqsave(&g_reclaim.free_pool.lock, flags);
++	if (!READ_ONCE(g_reclaim.free_pool.refill_enable) ||
++	    atomic_read(&g_reclaim.free_pool.count) >= g_reclaim.free_pool.high_mark) {
++		spin_unlock_irqrestore(&g_reclaim.free_pool.lock, flags);
++		return false;
++	}
+ 	list_add(&page->lru, &g_reclaim.free_pool.list);
+ 	atomic_inc(&g_reclaim.free_pool.count);
+ 	mod_node_page_state(&contig_page_data, NR_KERNEL_MISC_RECLAIMABLE, 1);
+ 	spin_unlock_irqrestore(&g_reclaim.free_pool.lock, flags);
++	return true;
+ }
+ 
+ static noinline struct page *free_pool_remove_page(struct zone *zone)
+@@ -718,7 +726,8 @@
+ 		g_reclaim.refill_count = 0;
+ 		mi_trace_begin("refill", true);
+ 
+-		while (atomic_read(&g_reclaim.refill_pool.count) <
++		while (!kthread_should_stop() && READ_ONCE(g_reclaim.refill_pool_refill_enable) &&
++		       atomic_read(&g_reclaim.refill_pool.count) <
+ 		       g_reclaim.refill_pool.high_mark) {
+ 			ktime_t start = ktime_get();
+ 			int batch = 0;
+@@ -1008,7 +1017,10 @@
+ 
+ 	free_pages = zone_page_state(zone, NR_FREE_PAGES);
+ 	cma_free = zone_page_state(zone, NR_FREE_CMA_PAGES);
+-	avail = free_pages - (zone->nr_reserved_highatomic + cma_free);
++	avail = READ_ONCE(zone->nr_reserved_highatomic);
++	if (free_pages <= cma_free || free_pages - cma_free <= avail)
++		return;
++	avail = free_pages - cma_free - avail;
+ 	threshold = min_wmark_pages(zone) + g_reclaim.free_pool.capture_gap_pages;
+ 	if (avail <= threshold)
+ 		return;
+@@ -1019,7 +1031,8 @@
+ 	if (atomic_read(&g_reclaim.free_pool.count) >= g_reclaim.free_pool.high_mark)
+ 		return;
+ 
+-	free_pool_add_page(page);
++	if (!free_pool_add_page(page))
++		return;
+ 	*bypass = true;
+ 
+ 	if (mi_reclaim_debug_flags & MI_DBG_WINDOW_TRACE)
+@@ -1275,7 +1288,7 @@
+ #define APPEND_LINE(buf, len, fmt, ...)					\
+ 	do {								\
+ 		if ((len) < PAGE_SIZE)					\
+-			(len) += snprintf((buf) + (len),		\
++			(len) += scnprintf((buf) + (len),		\
+ 					  PAGE_SIZE - (len),		\
+ 					  fmt, ##__VA_ARGS__);		\
+ 	} while (0)
+@@ -1519,13 +1532,42 @@
+ 		g_reclaim.free_pool.refill_enable = true;
+ }
+ 
+-static ssize_t info_store(struct kobject *kobj, struct kobj_attribute *attr,
++/* Serialize pool controls. Neither the allocator hook nor the worker takes
++ * this mutex. They recheck the enable flag under the respective list lock.
++ */
++static DEFINE_MUTEX(pool_control_lock);
++
++static void drain_pools(void)
++{
++	struct zone *zone = &contig_page_data.node_zones[ZONE_NORMAL];
++	struct page *page;
++
++	WRITE_ONCE(g_reclaim.refill_pool_refill_enable, false);
++	WRITE_ONCE(g_reclaim.free_pool.refill_enable, false);
++	while ((page = refill_pool_remove_page(zone))) {
++		__free_page(page);
++		cond_resched();
++	}
++	while ((page = free_pool_remove_page(zone))) {
++		/* Captured after free_pages_prepare(), with a zero refcount.
++		 * Restore the allocator state just as on pool allocation.
++		 */
++		prep_new_page(page, 0, GFP_NOWAIT, 0);
++		__free_page(page);
++		cond_resched();
++	}
++}
++
++static ssize_t info_store_locked(struct kobject *kobj, struct kobj_attribute *attr,
+ 			  const char *buf, size_t count)
+ {
+ 	char cmd[32] = {0};
+ 	int val = 0;
+ 
+-	if (sscanf(buf, "%31s %i", cmd, &val) < 1)
++	int fields = sscanf(buf, "%31s %i", cmd, &val);
++
++	if (fields < 1 || (fields == 1 && strcmp(cmd, "prefill") &&
++			   strcmp(cmd, "reset_stats") && strcmp(cmd, "cleanup")))
+ 		return -EINVAL;
+ 
+ 	if (strcmp(cmd, "enable") == 0) {
+@@ -1607,8 +1649,7 @@
+ 	}
+ 
+ 	if (strcmp(cmd, "cleanup") == 0) {
+-		g_reclaim.refill_pool_refill_enable = false;
+-		g_reclaim.free_pool.refill_enable = false;
++		drain_pools();
+ 		return count;
+ 	}
+ 
+@@ -1700,7 +1741,7 @@
+ 		return count;
+ 	}
+ 
+-	if (strcmp(cmd, "refill_alloc_fail_delay") == 0) {
++	if (strcmp(cmd, "refill_alloc_fail_delay") == 0 && val >= 0) {
+ 		g_reclaim.refill_alloc_fail_delay = val;
+ 		return count;
+ 	}
+@@ -1749,6 +1790,17 @@
+ 	}
+ 
+ 	return -EINVAL;
++}
++
++static ssize_t info_store(struct kobject *kobj, struct kobj_attribute *attr,
++			  const char *buf, size_t count)
++{
++	ssize_t ret;
++
++	mutex_lock(&pool_control_lock);
++	ret = info_store_locked(kobj, attr, buf, count);
++	mutex_unlock(&pool_control_lock);
++	return ret;
+ }
+ 
+ static ssize_t event_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+@@ -2204,13 +2256,6 @@
+ 	if (!pg->kobj)
+ 		return -ENOMEM;
+ 
+-	ret = sysfs_create_group(pg->kobj, &mi_reclaim_attr_group);
+-	if (ret) {
+-		kobject_put(pg->kobj);
+-		pg->kobj = NULL;
+-		return ret;
+-	}
+-
+ 	pg->refill_worker = kthread_run(refill_worker_fn, NULL, "umms_refill");
+ 	if (IS_ERR(pg->refill_worker)) {
+ 		pr_err("mi_reclaim: failed to create refill worker\n");
+@@ -2296,8 +2341,11 @@
+ 	pr_info("  enable_flags: 0x%x, efficiency_flags: 0x%x, refill_prio_boost: %d\n",
+ 		pg->enable_flags, pg->efficiency_flags, pg->refill_prio_boost);
+ 
+-	return 0;
+-
++	ret = sysfs_create_group(pg->kobj, &mi_reclaim_attr_group);
++	if (!ret)
++		return 0;
++
++	unregister_trace_android_vh_tune_swappiness(mi_tune_swappiness, NULL);
+ err_unreg_mmput:
+ 	unregister_trace_android_vh_mmput(mi_proc_exit_handler, NULL);
+ err_unreg_free_task:
+@@ -2320,7 +2368,9 @@
+ 	unregister_trace_android_vh_alloc_pages_reclaim_bypass(
+ 			mi_alloc_pages_reclaim_bypass, NULL);
+ err_stop_worker:
++	tracepoint_synchronize_unregister();
+ 	kthread_stop(pg->refill_worker);
++	drain_pools();
+ 	if (pg->kobj) {
+ 		kobject_put(pg->kobj);
+ 		pg->kobj = NULL;
+@@ -2332,6 +2382,7 @@
+ {
+ 	struct mi_reclaim_ctrl *pg = &g_reclaim;
+ 
++	sysfs_remove_group(pg->kobj, &mi_reclaim_attr_group);
+ 	unregister_trace_android_vh_tune_swappiness(mi_tune_swappiness, NULL);
+ 	unregister_trace_android_vh_mmput(mi_proc_exit_handler, NULL);
+ 	unregister_trace_android_vh_free_task(mi_free_task, NULL);
+@@ -2346,11 +2397,9 @@
+ 	unregister_trace_android_vh_alloc_pages_reclaim_bypass(
+ 			mi_alloc_pages_reclaim_bypass, NULL);
+ 
+-	if (pg->refill_worker)
+-		kthread_stop(pg->refill_worker);
+-
+-	pg->refill_pool_refill_enable = false;
+-	pg->free_pool.refill_enable = false;
++	tracepoint_synchronize_unregister();
++	kthread_stop(pg->refill_worker);
++	drain_pools();
+ 
+ 	if (pg->kobj) {
+ 		kobject_put(pg->kobj);
+--- a/mi_thermal_interface/mi_thermal_interface.c
++++ b/mi_thermal_interface/mi_thermal_interface.c
+@@ -1095,12 +1095,12 @@
+ 	create_mi_powersave_node();
+ 
+ #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
++	INIT_DELAYED_WORK(&mi_thermal_dev.work, usb_online_work);
+ 	usb_state.psy_nb.notifier_call = usb_online_callback;
+ 	result = power_supply_reg_notifier(&usb_state.psy_nb);
+ 	if (result < 0)
+ 		pr_err("usb online notifier registration error. return: %d\n", result);
+ 
+-	INIT_DELAYED_WORK(&mi_thermal_dev.work, usb_online_work);
+ #endif
+ 	return 0;
+ }
+@@ -1108,8 +1108,8 @@
+ static void __exit mi_thermal_interface_exit(void)
+ {
+ #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+-	if (mi_thermal_dev.dev)
+-		cancel_delayed_work_sync(&mi_thermal_dev.work);
++	power_supply_unreg_notifier(&usb_state.psy_nb);
++	cancel_delayed_work_sync(&mi_thermal_dev.work);
+ #endif
+ #if IS_ENABLED(CONFIG_MI_DISP_NOTIFIER)
+ 	mi_disp_unregister_client(&sm.thermal_notifier);
+--- a/migt/game_load.c
++++ b/migt/game_load.c
+@@ -223,6 +223,7 @@
+ 			st->freq[idx] = cur;
+ 			st->cnt[idx]++;
+ 		}
++		cpufreq_cpu_put(policy);
+ 	}
+ }
+ 
+--- a/mitee/core.c
++++ b/mitee/core.c
+@@ -486,13 +486,15 @@
+ 
+ 			task = mitee_task_alloc(ctx, MITEE_REE_REQUEST, msg_arg);
+ 			if (IS_ERR(task)) {
++				atomic_set(&optee->workers[id].active, 0);
+ 				pr_err("mitee task alloc failed\n");
+ 				rc = -ENOMEM;
+ 				goto err_sem;
+ 
+ 			}
+ 			mitee_bench_timestamp(msg_arg->session, "wake up worker");
+-			complete(&optee->workers[id].c);
++			smp_store_release(&optee->workers[id].pending, true);
++			wake_up(&optee->workers[id].wait);
+ 			if (DEBUG_CALL)
+ 				pr_info("wakeup mitee worker[%d] task[%d] session[%d]\n", id, task->id, msg_arg->session);
+ 			break;
+@@ -507,13 +509,8 @@
+ 
+ 	}
+ 
+-	while (true) {
+-		rc = wait_for_completion_interruptible(&task->c);
+-		if (rc == -ERESTARTSYS)
+-			continue;
+-		else
+-			break;
+-	}
++	/* The worker owns the task until completion, even on a pending signal. */
++	wait_for_completion(&task->c);
+ 
+ 	if (DEBUG_CALL)
+ 		pr_info("finish mitee worker[%d] task[%d] session[%d]\n", id, task->id, msg_arg->session);
+@@ -1080,7 +1077,7 @@
+ 	for (cnt = 0; cnt < optee->workers_count; cnt++) {
+ 		optee->workers[cnt].id = cnt;
+ 		optee->workers[cnt].private_data = (void *)optee;
+-		init_completion(&optee->workers[cnt].c);
++		init_waitqueue_head(&optee->workers[cnt].wait);
+ 		atomic_set(&optee->workers[cnt].active, 0);
+ 		snprintf(worker_name, 15, "mitee_worker/%d", cnt);
+ 		/* do not bind to specific cpu */
+@@ -1105,6 +1102,8 @@
+ 	return 0;
+ 
+ err_free_workers:
++	while (cnt > 0)
++		kthread_stop(optee->workers[--cnt].p);
+ 	kfree(optee->workers);
+ err_proc_remove:
+ 	mitee_proc_remove();
+@@ -1155,6 +1154,8 @@
+ 	u32 cnt = 0;
+ 
+ 	optee_remove_common(optee);
++	for (cnt = 0; cnt < optee->workers_count; cnt++)
++		kthread_stop(optee->workers[cnt].p);
+ 	mutex_destroy(&tee_mutex);
+ 
+ 	optee->comm_ops->deinit();
+@@ -1163,8 +1164,6 @@
+ 
+ 	mitee_msg_queue_deinit(&optee->msg_queue);
+ 	mitee_task_list_deinit(&optee->task_list);
+-	for (cnt = 0; cnt < optee->workers_count; cnt++)
+-		kthread_stop(optee->workers[cnt].p);
+ 
+ 	kfree(optee->workers);
+ 	kfree(optee);
+@@ -1180,4 +1179,3 @@
+ MODULE_VERSION("1.0");
+ MODULE_LICENSE("GPL v2");
+ MODULE_ALIAS("platform:optee");
+-MODULE_SOFTDEP("pre: xr_ffa-module");
+--- a/mitee/mitee_task.c
++++ b/mitee/mitee_task.c
+@@ -16,6 +16,7 @@
+ 
+ #include <asm/io.h>
+ #include <linux/errno.h>
++#include <linux/kthread.h>
+ #include <linux/io.h>
+ #include <linux/time64.h>
+ #include <linux/panic.h>
+@@ -679,9 +680,11 @@
+ 	atomic_inc(&optee->workers_run);
+ 
+ 	while (true) {
+-		rc = wait_for_completion_interruptible(&optee->workers[id].c);
+-		if (rc == -ERESTARTSYS)
+-			continue;
++		wait_event(pworker->wait, smp_load_acquire(&pworker->pending) ||
++			   kthread_should_stop());
++		if (!smp_load_acquire(&pworker->pending))
++			return 0;
++		WRITE_ONCE(pworker->pending, false);
+ 
+ 		rc = mitee_yielding_call(optee, id);
+ 		BUG_ON(rc);
+--- a/mitee/optee_private.h
++++ b/mitee/optee_private.h
+@@ -169,7 +169,8 @@
+ 	uint32_t id;
+ 	struct task_struct *p;
+ 	atomic_t active;
+-	struct completion c;
++	wait_queue_head_t wait;
++	bool pending;
+ 	void *private_data;
+ };
+ 
+--- a/mtk_fpsgo/base/src/fpsgo_base.c
++++ b/mtk_fpsgo/base/src/fpsgo_base.c
+@@ -108,17 +108,15 @@
+ 		return -ESRCH;
+ 	}
+ 
+-	/* Prevent p going away */
++	if ((p->flags & PF_NO_SETAFFINITY) ||
++	    READ_ONCE(p->group_leader->prio) < MAX_RT_PRIO) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
+ 	get_task_struct(p);
+ 	rcu_read_unlock();
+ 
+-	if (p->flags & PF_NO_SETAFFINITY) {
+-		retval = -EINVAL;
+-		goto out_put_task;
+-	}
+-
+ 	retval = set_cpus_allowed_ptr_by_kernel(p, in_mask);
+-out_put_task:
+ 	put_task_struct(p);
+ 	return retval;
+ }
+--- a/mtk_fpsgo/fbt/platform/fbt_cpu_platform.c
++++ b/mtk_fpsgo/fbt/platform/fbt_cpu_platform.c
+@@ -221,9 +221,17 @@
+ 	rcu_read_lock();
+ 	p = find_task_by_vpid(pid);
+ 
+-	if (likely(p))
++	if (likely(p)) {
++		struct task_struct *leader = p->group_leader;
++
+ 		get_task_struct(p);
+-
++		/* Preserve the launcher's and SystemUI's existing fork policy. */
++		if (leader && !p->sched_reset_on_fork &&
++		    !strncmp(p->comm, "RenderThread", TASK_COMM_LEN) &&
++		    (!strncmp(leader->comm, "com.miui.home", TASK_COMM_LEN) ||
++		     !strncmp(leader->comm, "ndroid.systemui", TASK_COMM_LEN)))
++			attr.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK;
++	}
+ 	rcu_read_unlock();
+ 
+ 	if (likely(p)) {
+--- a/mtk_fpsgo/fbt/src/xgf.c
++++ b/mtk_fpsgo/fbt/src/xgf.c
+@@ -1004,7 +1004,7 @@
+ 		}
+ 	}
+ 
+-	if (test_bit(KTF_TYPE, &render_iter->master_type) && index < count) {
++	if (xd_iter && test_bit(KTF_TYPE, &render_iter->master_type) && index < count) {
+ 		arr[index].pid = xd_iter->tid;
+ 		arr[index].action = xd_iter->action;
+ 		index++;
+@@ -2481,126 +2481,38 @@
+ 	{.name = "hrtimer_expire_exit", .func = xgf_hrtimer_expire_exit_tracer},
+ };
+ 
+-static void __nocfi xgf_tracing_register(void)
+-{
+-	int ret;
+-
+-	xgf_nr_cpus = xgf_num_possible_cpus();
+-
+-	/* xgf_irq_handler_entry_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[0].tp,
+-						xgf_tracepoints[0].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("irq trace: Couldn't activate tracepoint probe to irq_handler_entry\n");
+-		goto fail_reg_irq_handler_entry;
+-	}
+-	xgf_tracepoints[0].registered = true;
+-
+-	/* xgf_irq_handler_exit_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[1].tp,
+-						xgf_tracepoints[1].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("irq trace: Couldn't activate tracepoint probe to irq_handler_exit\n");
+-		goto fail_reg_irq_handler_exit;
+-	}
+-	xgf_tracepoints[1].registered = true;
+-
+-	/* xgf_sched_switch_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[2].tp,
+-						xgf_tracepoints[2].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("sched trace: Couldn't activate tracepoint probe to sched_switch\n");
+-		goto fail_reg_sched_switch;
+-	}
+-	xgf_tracepoints[2].registered = true;
+-
+-	/* xgf_sched_waking_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[3].tp,
+-						xgf_tracepoints[3].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("sched trace: Couldn't activate tracepoint probe to sched_waking\n");
+-		goto fail_reg_sched_waking;
+-	}
+-	xgf_tracepoints[3].registered = true;
+-
+-	/* xgf_hrtimer_expire_entry_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[4].tp,
+-						xgf_tracepoints[4].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("hrtimer trace: Couldn't activate tracepoint probe to hrtimer_expire_entry\n");
+-		goto fail_reg_hrtimer_expire_entry;
+-	}
+-	xgf_tracepoints[4].registered = true;
+-
+-	/* xgf_hrtimer_expire_exit_tracer */
+-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[5].tp,
+-						xgf_tracepoints[5].func,  NULL);
+-
+-	if (ret) {
+-		pr_info("hrtimer trace: Couldn't activate tracepoint probe to hrtimer_expire_exit\n");
+-		goto fail_reg_hrtimer_expire_exit;
+-	}
+-	xgf_tracepoints[5].registered = true;
+-
++static void __nocfi xgf_tracing_unregister(void)
++{
++	int i;
++
++	for (i = ARRAY_SIZE(xgf_tracepoints) - 1; i >= 0; i--) {
++		struct tracepoints_table *entry = &xgf_tracepoints[i];
++
++		if (entry->registered &&
++		    !xgf_tracepoint_probe_unregister(entry->tp, entry->func, NULL))
++			entry->registered = false;
++	}
+ 	atomic_set(&xgf_event_buffer_idx, 0);
+ 	atomic_set(&fstb_event_buffer_idx, 0);
+-	return; /* successful registered all */
+-
+-fail_reg_hrtimer_expire_exit:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[5].tp,
+-					xgf_tracepoints[5].func,  NULL);
+-	xgf_tracepoints[5].registered = false;
+-fail_reg_hrtimer_expire_entry:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[4].tp,
+-					xgf_tracepoints[4].func,  NULL);
+-	xgf_tracepoints[4].registered = false;
+-fail_reg_sched_waking:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[3].tp,
+-					xgf_tracepoints[3].func,  NULL);
+-	xgf_tracepoints[3].registered = false;
+-fail_reg_sched_switch:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[2].tp,
+-					xgf_tracepoints[2].func,  NULL);
+-	xgf_tracepoints[2].registered = false;
+-fail_reg_irq_handler_exit:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[1].tp,
+-					xgf_tracepoints[1].func,  NULL);
+-	xgf_tracepoints[1].registered = false;
+-fail_reg_irq_handler_entry:
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[0].tp,
+-					xgf_tracepoints[0].func,  NULL);
+-	xgf_tracepoints[0].registered = false;
+-
+-	atomic_set(&xgf_event_buffer_idx, 0);
+-	atomic_set(&fstb_event_buffer_idx, 0);
+-}
+-
+-static void __nocfi xgf_tracing_unregister(void)
+-{
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[0].tp,
+-					xgf_tracepoints[0].func,  NULL);
+-	xgf_tracepoints[0].registered = false;
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[1].tp,
+-					xgf_tracepoints[1].func,  NULL);
+-	xgf_tracepoints[1].registered = false;
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[2].tp,
+-					xgf_tracepoints[2].func,  NULL);
+-	xgf_tracepoints[2].registered = false;
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[3].tp,
+-					xgf_tracepoints[3].func,  NULL);
+-	xgf_tracepoints[3].registered = false;
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[4].tp,
+-					xgf_tracepoints[4].func,  NULL);
+-	xgf_tracepoints[4].registered = false;
+-	xgf_tracepoint_probe_unregister(xgf_tracepoints[5].tp,
+-					xgf_tracepoints[5].func,  NULL);
+-	xgf_tracepoints[5].registered = false;
+-
++}
++
++static void __nocfi xgf_tracing_register(void)
++{
++	int i;
++
++	xgf_nr_cpus = xgf_num_possible_cpus();
++	for (i = 0; i < ARRAY_SIZE(xgf_tracepoints); i++) {
++		struct tracepoints_table *entry = &xgf_tracepoints[i];
++
++		if (entry->registered)
++			continue;
++		if (!entry->tp || xgf_tracepoint_probe_register(entry->tp, entry->func, NULL)) {
++			pr_info("xgf: failed to activate %s\n", entry->name);
++			xgf_tracing_unregister();
++			return;
++		}
++		entry->registered = true;
++	}
+ 	atomic_set(&xgf_event_buffer_idx, 0);
+ 	atomic_set(&fstb_event_buffer_idx, 0);
+ }
+@@ -2648,7 +2560,7 @@
+ 	if (!xgf_ko_ready)
+ 		xgf_ko_ready = 1;
+ 
+-	ret = 1;
++	ret = xgf_ko_ready > 0;
+ out:
+ 	return ret;
+ }
+--- a/mtk_fpsgo/perfmgr_policy.c
++++ b/mtk_fpsgo/perfmgr_policy.c
+@@ -302,10 +302,11 @@
+ 		policy = cpufreq_cpu_get(i);
+ 		if (!policy) {
+ 			pr_err("%s: cpufreq policy not found for cpu%d\n", __func__, i);
+-			return;
++			break;
+ 		}
+ 		if (policy->cpu == 0) {
+ 			cpumask_andnot(&online_cpus, &online_cpus, policy->related_cpus);
++			cpufreq_cpu_put(policy);
+ 			continue;
+ 		}
+ 		s = &per_cpu(sync_info, policy->cpu);
+@@ -335,6 +336,7 @@
+ 			pr_err("Failed to update freq constraint in boost_adjust: %d\n", min_freq);
+ 
+ 		cpumask_andnot(&online_cpus, &online_cpus, policy->related_cpus);
++		cpufreq_cpu_put(policy);
+ 	}
+ 	put_online_cpus();
+ }
+@@ -837,6 +839,7 @@
+ 		}
+ 		ret = freq_qos_add_request(&policy->constraints, req,
+ 					   FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
++		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__, ret);
+ 			return ret;
+@@ -850,6 +853,7 @@
+ 		}
+ 		ret = freq_qos_add_request(&policy->constraints, req,
+ 					   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
++		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__, ret);
+ 			return ret;
+@@ -862,6 +866,7 @@
+ 		return -EINVAL;
+ 	}
+ 	perfmgr_policy_kobj = kobject_create_and_add("perfmgr_policy", &dev_root->kobj);
++	put_device(dev_root);
+ 	if (!perfmgr_policy_kobj) {
+ 		pr_err("%s: Failed to create perfmgr_policy_kobj\n", __func__);
+ 		return -ENOMEM;
+--- a/mtk_fpsgo/perfmgr_remap.c
++++ b/mtk_fpsgo/perfmgr_remap.c
+@@ -57,32 +57,29 @@
+ static int perfmgr_ddrfreq_remap_set(const char *buf,
+ 				     const struct kernel_param *param)
+ {
+-	int ret = 0;
+-	char *sptr, *token, *str;
+-	u32 val, i;
++	struct ddrfreq_remap_item next[MAX_REMAP];
++	char *copy, *cursor, *pair, *cpu;
++	int i, ret = -EINVAL;
+ 
+-	str = kstrdup(buf, GFP_KERNEL);
+-	if (!str)
++	copy = kstrdup(buf, GFP_KERNEL);
++	if (!copy)
+ 		return -ENOMEM;
+-	sptr = str;
++	cursor = strim(copy);
+ 	for (i = 0; i < MAX_REMAP; i++) {
+-		token = strsep(&sptr, ":");
+-		if (!token)
+-			return -EINVAL;
+-		ret = kstrtouint(token, 10, &val);
+-		if (ret < 0)
+-			return -EINVAL;
+-		val = max(val, 0U);
+-		val = min(val, U32_MAX);
+-		remap_table[i].cpufreq_khz = val;
+-		token = strsep(&sptr, " ");
+-		if (!token)
+-			return -EINVAL;
+-		ret = kstrtouint(token, 10, &val);
+-		if (ret < 0)
+-			return -EINVAL;
+-		remap_table[i].ddrfreq_khz = val;
++		pair = strsep(&cursor, " ");
++		if (!pair)
++			goto out;
++		cpu = strsep(&pair, ":");
++		if (!pair || kstrtouint(cpu, 10, &next[i].cpufreq_khz) ||
++		    kstrtouint(pair, 10, &next[i].ddrfreq_khz))
++			goto out;
+ 	}
++	if (!cursor) {
++		memcpy(remap_table, next, sizeof(next));
++		ret = 0;
++	}
++out:
++	kfree(copy);
+ 	return ret;
+ }
+ 
+--- a/node_cache/node_cache.c
++++ b/node_cache/node_cache.c
+@@ -257,7 +257,7 @@
+ 	if (!cur_bytes)
+ 		return SHRINK_EMPTY;
+ 
+-	target = (max_bytes * shrink_wmark) / 100U;
++	target = ((u64)max_bytes * shrink_wmark) / 100U;
+ 	excess = (long)cur_bytes - (long)target;
+ 	if (excess <= 0)
+ 		return SHRINK_EMPTY;
+@@ -346,6 +346,8 @@
+ {
+ 	struct node_cache_entry *entry;
+ 
++	if (idx > UINT_MAX)
++		return;
+ 	entry = node_cache_lookup_locked(ctx, (unsigned int)idx, true);
+ 	if (!entry)
+ 		return;
+@@ -487,6 +489,8 @@
+ 	void *src;
+ 	int ret;
+ 
++	if (idx > UINT_MAX)
++		return;
+ 	entry = node_cache_lookup_locked(ctx, (unsigned int)idx, false);
+ 	if (!entry)
+ 		return;
+--- a/os_cpu_perf_actuator/xr_fbt.c
++++ b/os_cpu_perf_actuator/xr_fbt.c
+@@ -126,9 +126,7 @@
+ 			pr_err("set qos: cred check failed\n");
+ 			return -EINVAL;
+ 		}
+-		rcu_read_lock();
+ 		target_uid = __kuid_val(task_uid(p));
+-		rcu_read_unlock();
+ 		if (cur_uid != target_uid) {
+ 			rcu_read_unlock();
+ 			pr_err("set qos: cred check failed\n");
+@@ -143,14 +141,14 @@
+ 	}
+ 
+ 	old_qos = (u32)(p->android_oem_data1[XR_FBT_OEM_SLOT] & 0xfULL);
+-	rcu_read_unlock();
+-
+ 	if (old_qos == qos) {
++		rcu_read_unlock();
+ 		pr_err("set qos: qos level is same\n");
+ 		return 0;
+ 	}
+ 
+ 	get_task_struct(p);
++	rcu_read_unlock();
+ 
+ 	if (qos == 0) {
+ 		struct sched_param param = { .sched_priority = 0 };
+--- a/rss_monitor/rss_monitor.c
++++ b/rss_monitor/rss_monitor.c
+@@ -277,8 +277,8 @@
+ 	}
+ 
+ 	w->tgid = entry->tgid;
+-	w->ppid = task->real_parent->tgid;
+ 	rcu_read_lock();
++	w->ppid = rcu_dereference(task->real_parent)->tgid;
+ 	uid = __kuid_val(task_uid(task));
+ 	rcu_read_unlock();
+ 	w->uid = uid;
+@@ -355,9 +355,12 @@
+ 	if (static_branch_unlikely(&rss_mon.debug_key))
+ 		start = ktime_get();
+ 
++	if ((unsigned int)member >= NR_MM_COUNTERS)
++		return;
++	rcu_read_lock();
+ 	task = current;
+ 	if (task->mm != mm) {
+-		task = mm->owner;
++		task = READ_ONCE(mm->owner);
+ 		if (!task)
+ 			goto out;
+ 	}
+@@ -386,6 +389,7 @@
+ 	rss_ht_try_insert(tgid, task, mm);
+ 
+ out:
++	rcu_read_unlock();
+ 	if (static_branch_unlikely(&rss_mon.debug_key) && start) {
+ 		atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), start)),
+ 			     &rss_mon.probe_total_ns);
+@@ -827,6 +831,7 @@
+ 	struct hlist_node *tmp;
+ 	int bkt;
+ 
++	proc_remove(rss_mon.proc_dir);
+ 	if (rss_mon.enabled)
+ 		tracepoint_probe_unregister(interests[0].tp,
+ 					    interests[0].func, NULL);
+@@ -837,7 +842,6 @@
+ 
+ 	flush_workqueue(rss_mon.wq);
+ 	destroy_workqueue(rss_mon.wq);
+-	proc_remove(rss_mon.proc_dir);
+ 	genl_unregister_family(&rss_mon_genl_family);
+ 
+ 	spin_lock(&rss_mon.ht_lock);
+--- a/scheduler/eas/sched_main.c
++++ b/scheduler/eas/sched_main.c
+@@ -194,7 +194,7 @@
+ 
+ 			uclamp_diff = (uclamp_diff
+ 				|| (READ_ONCE(sugov_data_ptr->uclamp[UCLAMP_MAX])
+-				!= READ_ONCE(rq->uclamp[UCLAMP_MIN].value)));
++				!= READ_ONCE(rq->uclamp[UCLAMP_MAX].value)));
+ 
+ 			if (uclamp_diff) {
+ 				int this_cpu = smp_processor_id();
+--- a/system_heap/mtk_extend_system_heap.c
++++ b/system_heap/mtk_extend_system_heap.c
+@@ -338,16 +338,10 @@
+ 			continue;
+ 
+ 		while (true) {
+-			spin_lock(&pool->lock);
+-			if (pool->count[POOL_LOWPAGE])
+-				page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
+-			else if (pool->count[POOL_HIGHPAGE])
++			/* remove() serializes the list and its count. */
++			page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
++			if (!page)
+ 				page = mtk_dmabuf_page_pool_remove(pool, POOL_HIGHPAGE);
+-			else {
+-				spin_unlock(&pool->lock);
+-				break;
+-			}
+-			spin_unlock(&pool->lock);
+ 			if (!page)
+ 				break;
+ 			list_add(&page->lru, &pages);
+@@ -668,7 +662,7 @@
+ 			pr_info("%s: order<%d> reserve page pool create success!\n",
+ 				__func__, orders[i]);
+ 			system_reserve_pools[i]->reserve_pool = true;
+-			system_reserve_pools[i]->order_index = orders[i];
++			system_reserve_pools[i]->order_index = i;
+ 			system_reserve_pools[i]->pool_list = system_reserve_pools;
+ 		}
+ 	}
+@@ -771,20 +765,6 @@
+ 		spool->order, sh, sl, rh, rl, served_app, delta, *gfp_mask, gfp_mask);
+ }
+ 
+-static inline struct page *get_page_from_pool(struct mtk_dmabuf_page_pool *pool)
+-{
+-	struct page *page = NULL;
+-
+-	spin_lock(&pool->lock);
+-	if (pool->count[POOL_HIGHPAGE])
+-		page = mtk_dmabuf_page_pool_remove(pool, POOL_HIGHPAGE);
+-	else if (pool->count[POOL_LOWPAGE])
+-		page = mtk_dmabuf_page_pool_remove(pool, POOL_LOWPAGE);
+-	spin_unlock(&pool->lock);
+-
+-	return page;
+-}
+-
+ static inline struct page *get_page_from_reserve_pool(bool served_app,
+ 						      struct mtk_dmabuf_page_pool *spool,
+ 						      struct mtk_dmabuf_page_pool *reserve_pool)
+@@ -803,7 +783,7 @@
+ 			if (!high_order)
+ 				delta = ktime_to_ms(ktime_get()) - start;
+ 			if (delta < reserve_extend_info.use_reserve_pool_max_time) {
+-				page = get_page_from_pool(reserve_pool);
++				page = mtk_dmabuf_page_pool_fetch(reserve_pool);
+ 				if (reserve_extend_info.debug & RESERVE_POOL)
+ 					pr_info_normal("reserve pool", page, served_app, spool, reserve_pool);
+ 				if (page)
+@@ -845,7 +825,7 @@
+ 			continue;
+ 		}
+ 
+-		page = get_page_from_pool(spool);
++		page = mtk_dmabuf_page_pool_fetch(spool);
+ 		if (!page && spool->order > 0) {
+ 			page = alloc_pages(spool->gfp_mask, spool->order);
+ 			if (reserve_extend_info.debug & HIGH_ORDER_SYSTEM_ALLOC)
+--- a/system_heap/mtk_page_pool.c
++++ b/system_heap/mtk_page_pool.c
+@@ -228,7 +228,7 @@
+ 	if (nr_to_scan == 0)
+ 		return mtk_dmabuf_page_pool_total(pool, high);
+ 
+-	while (freed < nr_to_scan) {
++	while (freed < nr_to_scan && can_do_shrink(pool, high)) {
+ 		struct page *page;
+ 
+ 		/* Try to free low pages first */
+@@ -325,7 +325,7 @@
+ 	for (i = 0; i < num_orders; i++) {
+ 		pool_list[i] = mtk_dmabuf_page_pool_create(order_flags[i], orders[i]);
+ 
+-		if (IS_ERR(pool_list[i])) {
++		if (IS_ERR_OR_NULL(pool_list[i])) {
+ 			int j;
+ 
+ 			pr_err("%s: page pool creation failed for order %d!\n",

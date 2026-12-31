@@ -1,0 +1,4 @@
+obj-m += mi_thermal_interface.o
+ccflags-y += -DCONFIG_MI_DISP_NOTIFIER=1 -DCONFIG_MI_THERMAL_ATC_ENABLE=1 -DCONFIG_MI_THERMAL_MULTI_CHARGE=1
+ccflags-y += -I$(TURNER_ROOT)/aosp-gki/common/drivers/base
+ccflags-y += -I$(TURNER_ROOT)/drivers/gpu/drm/mediatek/mediatek_v2/mi_disp

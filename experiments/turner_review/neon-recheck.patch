@@ -1,0 +1,4979 @@
+diff --git a/bootmonitor/bm_device.c b/bootmonitor/bm_device.c
+--- a/bootmonitor/bm_device.c
++++ b/bootmonitor/bm_device.c
+@@ -151,10 +151,9 @@
+ 	 * Try to resolve the device name by other means.
+ 	 */
+ 	for (i = 0; IS_ERR(bdev) && i <= DEFAULT_TIMEOUT; i++) {
+-		set_current_state(TASK_INTERRUPTIBLE);
+ 		MTN_PRINT_ERR("%s-%d:block2mtd: i %d\n", __func__, __LINE__, i);
+ 		if (i) {
+-			schedule_timeout(msecs_to_jiffies(1000));
++			schedule_timeout_interruptible(msecs_to_jiffies(1000));
+ 		}
+ 		wait_for_device_probe();
+ 
+@@ -501,7 +500,7 @@
+ 	vaddr = vmap(pages, page_count, VM_MAP | VM_IOREMAP, PAGE_KERNEL);
+ 	kfree(pages);
+ 
+-	return vaddr + offset_in_page(start);
++	return vaddr ? vaddr + offset_in_page(start) : NULL;
+ }
+ 
+ void monitor_get_pmsg(struct bootmonitor_context *cxt)
+@@ -510,11 +509,17 @@
+ 	struct pmsg_buffer_hdr *p_hdr = NULL;
+ 
+ 	MTN_PRINT_START();
+-	if (!cxt->monitor_data.mem_address || !cxt->monitor_data.pmsg_size) {
++	if (!cxt->monitor_data.mem_address || cxt->monitor_data.pmsg_size < sizeof(*p_hdr)) {
+ 		MTN_PRINT_INFO("mem_address or  pmsg_size NULL! should check dts\n");
+ 		return;
+ 	}
+ 
++	if (cxt->monitor_data.console_size > cxt->monitor_data.mem_size ||
++	    cxt->monitor_data.mem_size - cxt->monitor_data.console_size < 0xF000 ||
++	    cxt->monitor_data.pmsg_size >
++		    cxt->monitor_data.mem_size - cxt->monitor_data.console_size - 0xF000)
++		return;
++
+ 	pmsg_buffer_start = ram_vmap(
+ 		cxt->monitor_data.mem_address + cxt->monitor_data.console_size + 0xF000,
+ 		cxt->monitor_data.pmsg_size);
+@@ -527,28 +532,23 @@
+ 
+ 	if (p_hdr->sig == 0x43474244) {
+ 		void *oopsbuf = cxt->oops_buf + BOOT_MONITOR_HEADER_SIZE;
+-		uint8_t *p_buff_end = (uint8_t *)p_hdr->data + atomic_read(&p_hdr->size);
+-		int pmsg_cp_size = 0;
+-		int pstart = p_hdr->start.counter;
+-		int psize = p_hdr->size.counter;
+-
+-		pmsg_cp_size = PARTITION_PMSG_SIZE - BOOT_MONITOR_HEADER_SIZE;
+-		if (psize <= pmsg_cp_size)
+-			pmsg_cp_size = psize;
+-
+-		if (pstart >= pmsg_cp_size)
+-			memcpy(oopsbuf, p_hdr->data, pmsg_cp_size);
+-		else {
+-			memcpy(oopsbuf, p_buff_end - (pmsg_cp_size - pstart),
+-			       pmsg_cp_size - pstart);
+-			memcpy(oopsbuf + (pmsg_cp_size - pstart), p_hdr->data,
+-			       pstart);
+-		}
++		int pstart = atomic_read(&p_hdr->start);
++		int psize = atomic_read(&p_hdr->size);
++		int len, first;
++
++		if (pstart < 0 || psize <= 0 || pstart > psize ||
++		    psize > cxt->monitor_data.pmsg_size - sizeof(*p_hdr))
++			goto unmap;
++		len = min_t(int, psize, PARTITION_PMSG_SIZE - BOOT_MONITOR_HEADER_SIZE);
++		first = min(pstart, len);
++		memcpy(oopsbuf, p_hdr->data + (psize - (len - first)), len - first);
++		memcpy(oopsbuf + (len - first), p_hdr->data + (pstart - first), first);
+ 		MTN_PRINT_INFO("get pmsg done!\n");
+ 	} else {
+ 		MTN_PRINT_INFO("mtdoops: read pmsg failed sig = 0x%x \n", p_hdr->sig);
+ 	}
+-	vunmap(pmsg_buffer_start);
++unmap:
++	vunmap((void *)((unsigned long)pmsg_buffer_start & PAGE_MASK));
+ }
+ 
+ static int monitor_parse_dt_u32(struct platform_device *pdev,
+diff --git a/bootmonitor/boot_monitor.c b/bootmonitor/boot_monitor.c
+--- a/bootmonitor/boot_monitor.c
++++ b/bootmonitor/boot_monitor.c
+@@ -60,6 +60,9 @@
+ 		MTN_PRINT_ERR("%s-%d:cxt->oops_buf is %p\n", __func__, __LINE__, cxt->oops_buf);
+ 		vfree(cxt->oops_buf);
+ 	}
++	bdev = NULL;
++	bm_write_buffer = NULL;
++	cxt->oops_buf = NULL;
+ 	/*release netlink*/
+ 	//bm_netlink_exit();
+ 	platform_driver_unregister(&boot_monitor_driver);
+@@ -156,7 +159,6 @@
+ 			counts = bm_boot_events[bm_event_counts].warntime + 1;
+ 			MTN_PRINT_INFO("counts = bm_boot_events[%d].warntime = %d\n", bm_event_counts, bm_boot_events[bm_event_counts].warntime);
+ 			for(k = 0; k < counts; k ++) {
+-				set_current_state(TASK_INTERRUPTIBLE);
+ 				if (kthread_should_stop()) {
+ 					__set_current_state(TASK_RUNNING);
+ 					goto stopped;
+@@ -164,7 +166,7 @@
+ 				ret = find_event(bm_event_counts);
+ 				/*wait 1s*/
+ 				if(!ret && k != (counts - 1)) {
+-					schedule_timeout(msecs_to_jiffies(1000));
++					schedule_timeout_interruptible(msecs_to_jiffies(1000));
+ 					boottime ++;
+ 					continue;
+ 				} else if (!ret && k == bm_boot_events[bm_event_counts].warntime) {
+@@ -176,7 +178,7 @@
+ 					/*set counts to error time*/
+ 					counts = bm_boot_events[bm_event_counts].errortimes + 1;
+ 					MTN_PRINT_INFO("counts = bm_boot_events[%d].errortimes = %d\n", bm_event_counts, bm_boot_events[bm_event_counts].errortimes);
+-					schedule_timeout(msecs_to_jiffies(1000));
++					schedule_timeout_interruptible(msecs_to_jiffies(1000));
+ 					boottime ++;
+ 					continue;
+ 				} else if (boottime == DEFAULT_BOOT_TIME) {
+@@ -192,7 +194,8 @@
+ 				strncat(booterror, bm_boot_events[bm_event_counts].name, sizeof(bm_boot_events[bm_event_counts].name));
+ 				strncpy(prof_node, booterror, sizeof(booterror));
+ 				//bm_sendnlmsg(booterror);
+-				if(!get_bm_devices()) {
++				if (blackbox == BLACKBOX_VERSION && !strcmp(BOOT_MODE_NORMAL, bm_boot_mode) &&
++				    !get_bm_devices()) {
+ 					err = write_log_to_dev(cxt, bm_write_buffer, bm_event_counts);
+ 				}
+ 				MTN_PRINT_INFO("error write end\n");
+@@ -260,9 +263,9 @@
+ 	struct bootmonitor_context *cxt;
+ 
+ 	cxt = &boot_cxt;
+-	/* Keep the module inert on unsupported layouts and non-normal boots. */
++	/* Keep the proc interface visible even without bootloader hints. */
+ 	if (blackbox != BLACKBOX_VERSION || strcmp(BOOT_MODE_NORMAL, bm_boot_mode))
+-		return 0;
++		pr_warn("bootmonitor: unverified layout or boot mode, log writes disabled\n");
+ 
+ 	bm_write_buffer = vzalloc(PARTITION_KMSG_SIZE - HEADER_SIZE_4K);
+ 	if (!bm_write_buffer)
+diff --git a/cpq/cpq.c b/cpq/cpq.c
+--- a/cpq/cpq.c
++++ b/cpq/cpq.c
+@@ -517,7 +517,7 @@
+ 	min_shallow = DIV_ROUND_UP(cd->async_depth << tags->bitmap_tags.sb.shift,
+ 				   hctx->queue->nr_requests);
+ 	level = cpq_is_background_task() ? CPQ_LEVEL_LOWPRI : CPQ_LEVEL_DEFAULT;
+-	data->shallow_depth = (min_shallow * cd->level_depth_pct[level]) / 100;
++	data->shallow_depth = max_t(unsigned int, 1, (min_shallow * cd->level_depth_pct[level]) / 100);
+ }
+ 
+ static void cpq_prepare_request(struct request *rq)
+@@ -886,7 +886,7 @@
+ 	unsigned int level = CPQ_LEVEL_NR;
+ 	unsigned int i;
+ 
+-	if (name) {
++	if (name && cpq_blkcg->level == CPQ_LEVEL_NR) {
+ 		for (i = 0; i < ARRAY_SIZE(cpq_name_level_map); i++) {
+ 			if (strcmp(name, cpq_name_level_map[i].name) == 0) {
+ 				level = cpq_name_level_map[i].level;
+@@ -968,6 +968,8 @@
+ 	u64 val;
+ 
+ 	buf = strim(buf);
++	if (!*buf)
++		return -EINVAL;
+ 	val = simple_strtoull(buf, &endp, 0);
+ 	if (*endp == '\0' || sscanf(buf, "default %llu", &val) == 1) {
+ 		struct blkcg *blkcg = css_to_blkcg(of_css(of));
+diff --git a/cpufreq_sugov_ext/common.c b/cpufreq_sugov_ext/common.c
+--- a/cpufreq_sugov_ext/common.c
++++ b/cpufreq_sugov_ext/common.c
+@@ -115,6 +115,7 @@
+ 		ret |= of_property_read_u32_index(dn, EAS_PROP_OFFS_THERMAL_S, 0,
+ 					&info->offs_thermal_limit_s);
+ 		info->available = !ret;
++		of_node_put(dn);
+ 		pr_info("Get info: base_addr=0x%x, cap=0x%x, thermal=0x%x, avai=%d\n",
+ 					info->csram_base, info->offs_cap,
+ 					info->offs_thermal_limit_s, info->available);
+diff --git a/cpufreq_sugov_ext/mtk_energy_model/v3/static_power.c b/cpufreq_sugov_ext/mtk_energy_model/v3/static_power.c
+--- a/cpufreq_sugov_ext/mtk_energy_model/v3/static_power.c
++++ b/cpufreq_sugov_ext/mtk_energy_model/v3/static_power.c
+@@ -125,7 +125,7 @@
+ static int check_wl_support(void)
+ {
+ 	struct device_node *np;
+-	struct platform_device *pdev;
++	struct platform_device *pdev = NULL;
+ 	int ret = 0, support;
+ 	struct resource *res;
+ 
+@@ -156,21 +156,22 @@
+ 	if (!wl_base) {
+ 		pr_info("%s failed to map resource %pR\n", __func__, res);
+ 		ret = -ENOMEM;
+-		goto release_region;
++		goto no_res;
+ 	}
+ 
++	put_device(&pdev->dev);
+ 	wl_support = true;
+ 	pr_info("%s: wl supports\n", __func__);
+ 	of_node_put(np);
+ 
+ 	return 0;
+-release_region:
+-	release_mem_region(res->start, resource_size(res));
+ no_res:
+ 	pr_info("%s can't get mem resource %d\n", __func__, WL_MEM_RES_IND);
+ wl_disable:
+ 	pr_info("%s wl-support is disabled: %d\n", __func__, ret);
+ 	wl_support = false;
++	if (pdev)
++		put_device(&pdev->dev);
+ 	of_node_put(np);
+ 
+ 	return ret;
+@@ -183,6 +184,7 @@
+ 	curve_adj_node = of_parse_phandle(dvfs_node, "curve-adj-base", 0);
+ 	if (curve_adj_node) {
+ 		curve_adj_base = of_iomap(curve_adj_node, 0);
++		of_node_put(curve_adj_node);
+ 		if (!curve_adj_base) {
+ 			curve_adj_support = false;
+ 			return -ENODEV;
+@@ -230,7 +232,9 @@
+ 	unsigned int cpu_idx = 0;
+ 	unsigned int *cpu_cluster_id;
+ 
+-	cpu_cluster_id = kcalloc(get_nr_cpus(), sizeof(unsigned int), GFP_KERNEL);
++	cpu_cluster_id = kcalloc(nr_cpu_ids, sizeof(unsigned int), GFP_KERNEL);
++	if (!cpu_cluster_id)
++		return NULL;
+ 
+ 	for_each_possible_cpu(cpu_idx)
+ 		cpu_cluster_id[cpu_idx] = topology_cluster_id(cpu_idx);
+@@ -243,7 +247,9 @@
+ 	unsigned int cpu_idx = 0;
+ 	cpumask_t **cpu_cluster_mask;
+ 
+-	cpu_cluster_mask = kcalloc(get_nr_cpus(), sizeof(cpumask_t *), GFP_KERNEL);
++	cpu_cluster_mask = kcalloc(nr_cpu_ids, sizeof(cpumask_t *), GFP_KERNEL);
++	if (!cpu_cluster_mask)
++		return NULL;
+ 
+ 	for_each_possible_cpu(cpu_idx)
+ 		cpu_cluster_mask[cpu_idx] = topology_cluster_cpumask(cpu_idx);
+@@ -256,7 +262,7 @@
+ #if __LKG_DEBUG__
+ 	unsigned int i, power;
+ #endif
+-	int ret = 0, err = 0;
++	int ret = 0;
+ 	struct device_node *dvfs_node;
+ 	struct platform_device *pdev_temp;
+ 	struct resource *usram_res, *csram_res, *eem_res;
+@@ -269,36 +275,22 @@
+ 	}
+ 
+ 	pdev_temp = of_find_device_by_node(dvfs_node);
+-	if (pdev_temp == NULL) {
+-		pr_info("failed to find pdev @ %s\n", __func__);
++	if (!pdev_temp) {
++		of_node_put(dvfs_node);
+ 		return -EINVAL;
+ 	}
+-
+ 	usram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-	if (usram_res) {
+-		usram_base = ioremap(usram_res->start, resource_size(usram_res));
+-		pr_info("%s usram_base: %p\n", __func__, usram_base);
+-	} else {
+-		pr_info("%s can't get resource, ret: %d\n", __func__, err);
+-		return -ENODEV;
+-	}
+-
+ 	csram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 1);
+-	if (csram_res) {
+-		csram_base = ioremap(csram_res->start, resource_size(csram_res));
+-		pr_info("%s csram_base: %p\n", __func__, csram_base);
+-	} else {
+-		pr_info("%s can't get resource, ret: %d\n", __func__, err);
+-		return -ENODEV;
+-	}
+-
+ 	eem_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 2);
+-	if (eem_res) {
+-		eemsn_log_base = ioremap(eem_res->start, resource_size(eem_res));
+-		pr_info("%s eemsn_log_base: %p\n", __func__, eemsn_log_base);
+-	} else {
++	if (!usram_res || !csram_res || !eem_res) {
+ 		ret = -ENODEV;
+-		pr_info("%s can't get EEM resource, ret: %d\n", __func__, ret);
++		goto error;
++	}
++	usram_base = ioremap(usram_res->start, resource_size(usram_res));
++	csram_base = ioremap(csram_res->start, resource_size(csram_res));
++	eemsn_log_base = ioremap(eem_res->start, resource_size(eem_res));
++	if (!usram_base || !csram_base || !eemsn_log_base) {
++		ret = -ENOMEM;
+ 		goto error;
+ 	}
+ 
+@@ -335,6 +327,12 @@
+ 	mtk_em_base_info->cpu_cluster_id = get_cpu_cluster_id_array();
+ 	mtk_em_base_info->cpu_cluster_mask = get_cpu_cluster_mask_array();
+ 
++	if (!mtk_em_base_info->cpu_cluster_id || !mtk_em_base_info->cpu_cluster_mask) {
++		ret = -ENOMEM;
++		goto error;
++	}
++	put_device(&pdev_temp->dev);
++	of_node_put(dvfs_node);
+ 	info.init = 0x5A5A;
+ 
+ 	pr_info("[Static Power v3.0.0] Prepare MTK EM info done\n");
+@@ -342,12 +340,29 @@
+ 	return ret;
+ 
+ error:
++	put_device(&pdev_temp->dev);
++	of_node_put(dvfs_node);
++	if (mtk_em_base_info) {
++		kfree(mtk_em_base_info->cpu_cluster_id);
++		kfree(mtk_em_base_info->cpu_cluster_mask);
++		kfree(mtk_em_base_info);
++		mtk_em_base_info = NULL;
++	}
++	kfree(mtk_mapping.cpu_to_dsu);
++	mtk_mapping.cpu_to_dsu = NULL;
++	if (wl_base)
++		iounmap(wl_base);
++	if (curve_adj_base)
++		iounmap(curve_adj_base);
++	wl_base = curve_adj_base = NULL;
++	wl_support = curve_adj_support = false;
+ 	if (usram_base)
+ 		iounmap(usram_base);
+ 	if (csram_base)
+ 		iounmap(csram_base);
+ 	if (eemsn_log_base)
+ 		iounmap(eemsn_log_base);
++	usram_base = csram_base = eemsn_log_base = NULL;
+ 	return ret;
+ }
+ 
+diff --git a/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c b/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c
+--- a/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c
++++ b/cpufreq_sugov_ext/sugov/cpufreq_sugov_main.c
+@@ -131,18 +131,19 @@
+ typedef void (*oem_freq_f)(void *unused, unsigned long util, unsigned long freq,
+ 				unsigned long cap, unsigned long *next_freq,
+ 				struct cpufreq_policy *policy, bool *need_freq_update);
+-static oem_freq_f oem_set_freq_hook;
++static oem_freq_f __rcu oem_set_freq_hook;
+ 
+ void register_oem_freq_hook(oem_freq_f hook)
+ {
+ 	if (hook)
+-		oem_set_freq_hook = hook;
++		rcu_assign_pointer(oem_set_freq_hook, hook);
+ }
+ EXPORT_SYMBOL_GPL(register_oem_freq_hook);
+ 
+ void unregister_oem_freq_hook(void)
+ {
+-	oem_set_freq_hook = NULL;
++	RCU_INIT_POINTER(oem_set_freq_hook, NULL);
++	synchronize_rcu();
+ }
+ EXPORT_SYMBOL_GPL(unregister_oem_freq_hook);
+ 
+@@ -204,22 +205,31 @@
+ 	return false;
+ }
+ 
+-static int wl_dsu_cnt_cached;
+-static int wl_cpu_cnt_cached;
++/* Keep the public sugov_policy layout unchanged. */
++struct mtk_policy_state {
++	struct sugov_policy sg;
++	int wl_dsu_cnt_cached;
++	int wl_cpu_cnt_cached;
++};
++
+ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
+ 				   unsigned int next_freq)
+ {
++	struct mtk_policy_state *state = container_of(sg_policy, struct mtk_policy_state, sg);
++	int dsu_count = READ_ONCE(wl_dsu_delay_ch_cnt);
++	int cpu_count = READ_ONCE(wl_cpu_delay_ch_cnt);
++
+ 	if (sugov_up_down_rate_limit(sg_policy, time, next_freq))
+ 		return false;
+ 
+-	if (sg_policy->need_freq_update || wl_dsu_cnt_cached != wl_dsu_delay_ch_cnt ||
+-		wl_cpu_cnt_cached != wl_cpu_delay_ch_cnt || enq_force_update_freq(sg_policy)) {
++	if (sg_policy->need_freq_update || state->wl_dsu_cnt_cached != dsu_count ||
++		state->wl_cpu_cnt_cached != cpu_count || enq_force_update_freq(sg_policy)) {
+ 		sg_policy->need_freq_update = false;
+ 	} else if (sg_policy->next_freq == next_freq)
+ 		return false;
+ 
+-	wl_dsu_cnt_cached = wl_dsu_delay_ch_cnt;
+-	wl_cpu_cnt_cached = wl_cpu_delay_ch_cnt;
++	state->wl_dsu_cnt_cached = dsu_count;
++	state->wl_cpu_cnt_cached = cpu_count;
+ 	sg_policy->next_freq = next_freq;
+ 	sg_policy->last_freq_update_time = time;
+ 
+@@ -268,8 +278,12 @@
+ 	if (next_freq) {
+ 		unsigned long oem_freq = (unsigned int)next_freq;
+ 
+-		if (oem_set_freq_hook) {
+-			oem_set_freq_hook(NULL, util, oem_freq, max, &oem_freq,
++		oem_freq_f hook;
++
++		rcu_read_lock();
++		hook = rcu_dereference(oem_set_freq_hook);
++		if (hook) {
++			hook(NULL, util, oem_freq, max, &oem_freq,
+ 				      policy, &need_freq_update);
+ 			freq = oem_freq;
+ 			if (need_freq_update)
+@@ -277,6 +291,7 @@
+ 		} else {
+ 			freq = oem_freq;
+ 		}
++		rcu_read_unlock();
+ 	} else {
+ 		freq = map_util_freq(util, freq, max);
+ 		if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
+@@ -723,13 +738,13 @@
+ 
+ 	ignore_dl_rate_limit(sg_cpu);
+ 
++	/* Thermal hints apply even if this frequency update is rate-limited. */
++	mtk_set_cpu_min_opp_single(sg_cpu);
+ 	if (!sugov_should_update_freq(sg_policy, time)) {
+ 		raw_spin_unlock(&sg_policy->update_lock);
+ 		return;
+ 	}
+ 
+-	/* Critical Task aware thermal throttling, notify thermal */
+-	mtk_set_cpu_min_opp_single(sg_cpu);
+ 	sugov_get_util(sg_cpu);
+ 	sugov_iowait_apply(sg_cpu, time, max_cap);
+ 	if (trace_sugov_ext_util_enabled()) {
+@@ -986,7 +1001,7 @@
+ {
+ 	struct sugov_policy *sg_policy;
+ 
+-	sg_policy = kzalloc(sizeof(*sg_policy), GFP_KERNEL);
++	sg_policy = kzalloc(sizeof(struct mtk_policy_state), GFP_KERNEL);
+ 	if (!sg_policy)
+ 		return NULL;
+ 
+@@ -1135,9 +1150,8 @@
+ 	if (ret)
+ 		goto fail;
+ 
+-	policy->dvfs_possible_from_any_cpu = 1;
+-
+ out:
++	policy->dvfs_possible_from_any_cpu = 1;
+ 	mutex_unlock(&global_tunables_lock);
+ 	return 0;
+ 
+@@ -1499,16 +1513,12 @@
+ 	return cpufreq_register_governor(&mtk_gov);
+ }
+ 
+-static void __exit cpufreq_mtk_exit(void)
+-{
+-	cpufreq_unregister_governor(&mtk_gov);
+-}
+ 
+ #if IS_BUILTIN(CONFIG_MTK_CPUFREQ_SUGOV_EXT)
+ late_initcall(cpufreq_mtk_init);
+ #else
+ module_init(cpufreq_mtk_init);
+ #endif
+-module_exit(cpufreq_mtk_exit);
++/* Restricted capacity hooks and the static power driver must remain live. */
+ 
+ MODULE_LICENSE("GPL");
+diff --git a/cpufreq_sugov_ext/sugov/dsu_interface.c b/cpufreq_sugov_ext/sugov/dsu_interface.c
+--- a/cpufreq_sugov_ext/sugov/dsu_interface.c
++++ b/cpufreq_sugov_ext/sugov/dsu_interface.c
+@@ -37,97 +37,66 @@
+ }
+ EXPORT_SYMBOL_GPL(get_cdsu_sram_base_addr);
+ 
+-int dsu_pwr_swpm_init(void)
++int mtk_map_sched_sram(const char *node, int index, void __iomem **addr)
+ {
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct resource *res;
++	int ret = -ENODEV;
+ 
+-	struct device_node *dev_node;
+-	struct platform_device *pdev_temp;
+-	struct resource *sram_res;
+-	int ret = 0;
+-
+-	/* init l3ctl sram*/
+-	dev_node = of_find_node_by_name(NULL, "cpuqos-v3");
+-	if (!dev_node) {
+-		pr_info("failed to find node cpuqos-v3 @ %s\n", __func__);
+-		return -ENODEV;
+-	}
+-
+-	pdev_temp = of_find_device_by_node(dev_node);
+-	if (!pdev_temp) {
+-		pr_info("failed to find cpuqos_v3 pdev @ %s\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-	if (sram_res) {
+-		l3ctl_sram_base_addr = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-	} else {
+-		pr_info("%s can't get cpuqos_v3 resource\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	/* init wlc sram */
+-	dev_node = of_find_node_by_name(NULL, "wl-info");
+-	if (!dev_node) {
+-		pr_info("failed to find node wl_info @ %s\n", __func__);
++	np = of_find_node_by_name(NULL, node);
++	if (!np)
+ 		return -ENODEV;
+-	}
+-
+-	pdev_temp = of_find_device_by_node(dev_node);
+-	if (!pdev_temp) {
+-		pr_info("failed to find wl_info pdev @ %s\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-	if (sram_res) {
+-		wlc_sram_base_addr = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-	} else {
+-		pr_info("%s can't get wl_info resource\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	/* init clkg sram */
+-	dev_node = of_find_node_by_name(NULL, "cpuhvfs");
+-	if (!dev_node) {
+-		pr_info("failed to find node cpuhvfs @ %s\n", __func__);
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
+ 		return -ENODEV;
++	res = platform_get_resource(pdev, IORESOURCE_MEM, index);
++	if (res) {
++		*addr = ioremap(res->start, resource_size(res));
++		ret = *addr ? 0 : -ENOMEM;
+ 	}
++	put_device(&pdev->dev);
++	return ret;
++}
+ 
+-	pdev_temp = of_find_device_by_node(dev_node);
+-	if (!pdev_temp) {
+-		pr_info("failed to find cpuhvfs pdev @ %s\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-
+-	if (sram_res)
+-		clkg_sram_base_addr = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-	else {
+-		pr_info("%s can't get cpuhvfs resource\n", __func__);
+-		return -ENODEV;
+-	}
+-
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 1);
+-
+-	if (sram_res)
+-		cdsu_sram_base_addr = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-	else {
+-		pr_info("%s can't get cpuhvfs resource\n", __func__);
+-		return -ENODEV;
+-	}
++int dsu_pwr_swpm_init(void)
++{
++	int ret;
++	void __iomem *l3, *wlc, *clkg, *cdsu;
+ 
++	ret = mtk_map_sched_sram("cpuqos-v3", 0, &l3);
++	if (ret)
++		return ret;
++	ret = mtk_map_sched_sram("wl-info", 0, &wlc);
++	if (ret)
++		goto unmap_l3;
++	ret = mtk_map_sched_sram("cpuhvfs", 0, &clkg);
++	if (ret)
++		goto unmap_wlc;
++	ret = mtk_map_sched_sram("cpuhvfs", 1, &cdsu);
++	if (ret)
++		goto unmap_clkg;
++	l3ctl_sram_base_addr = l3;
++	wlc_sram_base_addr = wlc;
++	clkg_sram_base_addr = clkg;
++	cdsu_sram_base_addr = cdsu;
++	return 0;
++
++unmap_clkg:
++	iounmap(clkg);
++unmap_wlc:
++	iounmap(wlc);
++unmap_l3:
++	iounmap(l3);
+ 	return ret;
+ }
+ 
+ /* write pelt weight and pelt sum */
+ void update_pelt_data(unsigned int pelt_weight, unsigned int pelt_sum)
+ {
++	if (!l3ctl_sram_base_addr)
++		return;
+ 	iowrite32(pelt_sum, l3ctl_sram_base_addr+PELT_SUM_OFFSET);
+ 	iowrite32(pelt_weight, l3ctl_sram_base_addr+PELT_WET_OFFSET);
+ }
+@@ -139,6 +108,8 @@
+ 	unsigned int wl;
+ 	unsigned int offset;
+ 
++	if (!wlc_sram_base_addr || wl_idx >= sizeof(wl))
++		return 0;
+ 	wl = ioread32(wlc_sram_base_addr);
+ 	offset = wl_idx * 0x8;
+ 	wl = (wl >> offset) & 0xff;
+diff --git a/cpufreq_sugov_ext/sugov/dsu_interface.h b/cpufreq_sugov_ext/sugov/dsu_interface.h
+--- a/cpufreq_sugov_ext/sugov/dsu_interface.h
++++ b/cpufreq_sugov_ext/sugov/dsu_interface.h
+@@ -16,5 +16,6 @@
+ void __iomem *get_cdsu_sram_base_addr(void);
+ unsigned int get_wl(unsigned int wl_idx);
+ void update_pelt_data(unsigned int pelt_weight, unsigned int pelt_sum);
++int mtk_map_sched_sram(const char *node, int index, void __iomem **addr);
+ int dsu_pwr_swpm_init(void);
+ #endif
+diff --git a/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c b/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c
+--- a/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c
++++ b/cpufreq_sugov_ext/sugov/nonlinear_opp_cap.c
+@@ -1828,20 +1828,24 @@
+ 
+ int init_pd_topology(void)
+ {
+-	int i, cpu, nr_cpu = 0;
++	int i, cpu;
+ 
+ 	pd_count = 0;
+ 	for_each_possible_cpu(cpu) {
+ 		pd_count = max(pd_count, topology_cluster_id(cpu));
+-		nr_cpu++;
+ 	}
+ 	pd_count++;
+ 
+-	cpu2cluster_id = kcalloc(nr_cpu, sizeof(int), GFP_KERNEL);
++	cpu2cluster_id = kcalloc(nr_cpu_ids, sizeof(int), GFP_KERNEL);
++	if (!cpu2cluster_id)
++		return -ENOMEM;
+ 
+ 	pd_cpumask = kcalloc(pd_count, sizeof(struct cpumask), GFP_KERNEL);
+-	if (!pd_cpumask)
++	if (!pd_cpumask) {
++		kfree(cpu2cluster_id);
++		cpu2cluster_id = NULL;
+ 		return -ENOMEM;
++	}
+ 
+ 	for (i = 0; i < pd_count; i++) {
+ 		cpumask_clear(&pd_cpumask[i]);
+@@ -1854,14 +1858,9 @@
+ 	return 0;
+ }
+ 
+-static long *mtk_em_api_data;
++static long mtk_em_api_data[4];
+ long *get_mtk_em_api_data(void)
+ {
+-	mtk_em_api_data = kcalloc(4, sizeof(long), GFP_KERNEL);
+-	mtk_em_api_data[0] = MAX_NR_CPUS;
+-	mtk_em_api_data[1] = pd_count;
+-	mtk_em_api_data[2] = nr_wl;
+-	mtk_em_api_data[3] = (long)cpu2cluster_id;
+ 	return mtk_em_api_data;
+ }
+ EXPORT_SYMBOL(get_mtk_em_api_data);
+@@ -1887,69 +1886,14 @@
+ 
+ int init_dpt_io(void)
+ {
+-	struct device_node *dev_node;
+-	struct platform_device *pdev_temp;
+-	struct resource *sram_res;
+-
+-	/* init dpt io*/
+-	dev_node = of_find_node_by_name(NULL, "dpt-info");
+-	if (!dev_node) {
+-		pr_info("failed to find node dpt-info @ %s\n", __func__);
+-		return -ENODEV;
+-	}
+-
+-	pdev_temp = of_find_device_by_node(dev_node);
+-	if (!pdev_temp) {
+-		pr_info("failed to find dpt-info pdev @ %s\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-	if (sram_res) {
+-		dpt_sram_base = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-		pr_info("dpt_sram_base init over\n");
+-	} else {
+-		pr_info("%s can't get dpt-info resource\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	if (!dpt_sram_base) {
+-		pr_info("dpt info failed\n");
+-		return -EIO;
+-	}
+-
+-	pr_info("dpt io init done\n");
+-
+-	/* init collab type 0 io */
+-	dev_node = of_find_node_by_name(NULL, "collab-type-0-info");
+-	if (!dev_node) {
+-		pr_info("failed to find node collab_type_0-info @ %s\n", __func__);
+-		return -ENODEV;
+-	}
+-
+-	pdev_temp = of_find_device_by_node(dev_node);
+-	if (!pdev_temp) {
+-		pr_info("failed to find collab_type_0-info pdev @ %s\n", __func__);
+-		return -EINVAL;
+-	}
++	int ret;
+ 
+-	sram_res = platform_get_resource(pdev_temp, IORESOURCE_MEM, 0);
+-	if (sram_res) {
+-		collab_type_0_sram_base = ioremap(sram_res->start,
+-				resource_size(sram_res));
+-		pr_info("init collab_type_0_sram_base over\n");
+-	} else {
+-		pr_info("%s can't get collab_type_0-info resource\n", __func__);
+-		return -EINVAL;
+-	}
++	ret = mtk_map_sched_sram("dpt-info", 0, &dpt_sram_base);
++	if (ret)
++		return ret;
+ 
+-	if (!collab_type_0_sram_base) {
+-		pr_info("collab_type_0-info failed\n");
+-		return -EIO;
+-	}
+-	pr_info("collab_type_0-info init done\n");
+-	return 0;
++	/* DPT remains usable when the optional collaboration block is absent. */
++	return mtk_map_sched_sram("collab-type-0-info", 0, &collab_type_0_sram_base);
+ }
+ 
+ #define VAL1_OFFSET 0x0
+@@ -2077,11 +2021,18 @@
+ #if IS_ENABLED(CONFIG_MTK_GEARLESS_SUPPORT)
+ 	nr_wl = mtk_mapping.total_type;
+ #endif
++	/* Immutable after init. The stock EM consumer borrows this table. */
++	mtk_em_api_data[0] = MAX_NR_CPUS;
++	mtk_em_api_data[1] = pd_count;
++	mtk_em_api_data[2] = nr_wl;
++	mtk_em_api_data[3] = (long)cpu2cluster_id;
+ 	init_sys_max_cap_cpu();
+ 
+ 	ret = init_dpt_io();
+-	if (ret)
++	if (ret) {
+ 		pr_info("init_dpt_io fail, return=%d\n", ret);
++		ret = 0; /* DPT is optional. */
++	}
+ 
+ 	if (legacy_api_support_get()) {
+ 		for (int i = 0; i < MAX_NR_CPUS; i++) {
+@@ -2255,7 +2206,7 @@
+ 	struct cpufreq_policy *policy;
+ 	int i = 0;
+ 
+-	if (cpu < 0 || cpu > MAX_NR_CPUS)
++	if (cpu < 0 || cpu >= MAX_NR_CPUS || cpu >= nr_cpu_ids)
+ 		return -1;
+ 
+ 	if (margin < -2000 || margin > 95)
+@@ -2278,7 +2229,7 @@
+ 	struct cpufreq_policy *policy;
+ 	int i = 0;
+ 
+-	if (cpu < 0 || cpu > MAX_NR_CPUS)
++	if (cpu < 0 || cpu >= MAX_NR_CPUS || cpu >= nr_cpu_ids)
+ 		return -1;
+ 
+ 	if (margin < -2000 || margin > 95)
+@@ -2298,13 +2249,27 @@
+ 
+ int get_target_margin(int cpu)
+ {
+-	return (100 - (SCHED_CAPACITY_SCALE * 100) / target_margin[cpu]);
++	int value;
++
++	if (cpu < 0 || cpu >= MAX_NR_CPUS || cpu >= nr_cpu_ids)
++		return -1;
++	value = READ_ONCE(target_margin[cpu]);
++	if (!value)
++		return -1;
++	return 100 - (SCHED_CAPACITY_SCALE * 100) / value;
+ }
+ EXPORT_SYMBOL_GPL(get_target_margin);
+ 
+ int get_target_margin_low(int cpu)
+ {
+-	return (100 - (SCHED_CAPACITY_SCALE * 100) / target_margin_low[cpu]);
++	int value;
++
++	if (cpu < 0 || cpu >= MAX_NR_CPUS || cpu >= nr_cpu_ids)
++		return -1;
++	value = READ_ONCE(target_margin_low[cpu]);
++	if (!value)
++		return -1;
++	return 100 - (SCHED_CAPACITY_SCALE * 100) / value;
+ }
+ EXPORT_SYMBOL_GPL(get_target_margin_low);
+ 
+@@ -2316,7 +2281,7 @@
+ 	int i = 0;
+ 	struct cpufreq_policy *policy;
+ 
+-	if (cpu < 0 || cpu > MAX_NR_CPUS)
++	if (cpu < 0 || cpu >= MAX_NR_CPUS || cpu >= nr_cpu_ids)
+ 		return -1;
+ 
+ 	if (freq == 0) {
+@@ -2509,7 +2474,7 @@
+ 	last_wall_time_stamp[cpu_idx] = wall_time_stamp;
+ 	duration_wind[cpu_idx] = duration;
+ 	duration_act[cpu_idx] = active_duration;
+-	return div_u64((active_duration << SCHED_CAPACITY_SHIFT), duration);
++	return duration ? div64_u64(active_duration << SCHED_CAPACITY_SHIFT, duration) : 0;
+ }
+ 
+ void update_active_ratio_policy(struct cpumask *cpumask)
+@@ -2517,6 +2482,10 @@
+ 	unsigned int cpu_idx, cpu_id, first_cpu = cpumask_first(cpumask);
+ 	unsigned int policy_max_active_ratio_tmp = 0;
+ 
++	if (first_cpu >= nr_cpu_ids)
++		return;
++	cpu_id = first_cpu;
++
+ 	for_each_cpu(cpu_idx, cpumask) {
+ 		cpu_active_ratio_cap[cpu_idx] = update_cpu_active_ratio(cpu_idx);
+ 		if (cpu_active_ratio_cap[cpu_idx] > policy_max_active_ratio_tmp) {
+@@ -2732,7 +2701,7 @@
+ {
+ 	struct cfs_rq *cfs_rq = &cpu_rq(cpu)->cfs;
+ 	unsigned long util = READ_ONCE(cfs_rq->avg.util_avg);
+-	unsigned long runnable;
++	unsigned long runnable = 0;
+ 
+ 	if (is_runnable_boost_enable() && boost) {
+ 		runnable = READ_ONCE(cfs_rq->avg.runnable_avg);
+@@ -2749,7 +2718,7 @@
+ 
+ 		util_est = READ_ONCE(cfs_rq->avg.util_est);
+ 
+-		if (dst_cpu == cpu)
++		if (p && dst_cpu == cpu)
+ 			util_est += _task_util_est(p);
+ 		else if (p && unlikely(task_on_rq_queued(p) || current == p))
+ 			lsub_positive(&util_est, _task_util_est(p));
+diff --git a/mi_mempool/mi_mempool_main.c b/mi_mempool/mi_mempool_main.c
+--- a/mi_mempool/mi_mempool_main.c
++++ b/mi_mempool/mi_mempool_main.c
+@@ -268,6 +268,7 @@
+ 	struct proc_node *node = NULL;
+ 	unsigned long flags;
+ 	bool bypass_throttle;
++	int cached_id;
+ 	char trace_buf[256] = {0};
+ 
+ 	if (pg_mi_mempool->config & DEBUG_WHITELIST_CHECK)
+@@ -290,9 +291,10 @@
+ 
+ 	spin_lock_irqsave(&proc_tree_lock, flags);
+ 	node = get_proc_node_by_pid_locked(current->group_leader->pid);
++	cached_id = node ? node->process_id : 0;
+ 	spin_unlock_irqrestore(&proc_tree_lock, flags);
+ 
+-	if (!node) {
++	if (!cached_id) {
+ 		int i, pid_idx = 0;
+ 
+ 		for (i = 0; i < COMM_WHITELIST_LEN; i++) {
+@@ -311,18 +313,19 @@
+ 			}
+ 		}
+ 
++		/* Dynamic PIDs may be edited at any time. Cache only static
++		 * comm matches, never a miss or a mutable whitelist slot.
++		 */
++		spin_lock_irqsave(&proc_tree_lock, flags);
+ 		for (i = 0; i < PID_WHITELIST_LEN; i++) {
+-			if (!invalid_pid_whitelist[i] && current->group_leader &&
++			if (!invalid_pid_whitelist[i] &&
+ 			    current->group_leader->pid == pid_whitelist[i]) {
+ 				pid_idx = COMM_WHITELIST_LEN + i + 1;
+-				insert_new_proc_node(current->group_leader->pid, pid_idx);
+-				goto matched;
++				break;
+ 			}
+ 		}
+-
+-		if (current->group_leader)
+-			insert_new_proc_node(current->group_leader->pid, 0);
+-		return 0;
++		spin_unlock_irqrestore(&proc_tree_lock, flags);
++		return pid_idx;
+ 
+ matched:
+ 		if (pg_mi_mempool->config & DEBUG_LOG) {
+@@ -334,7 +337,7 @@
+ 		}
+ 		return pid_idx;
+ 	}
+-	return node->process_id;
++	return cached_id;
+ }
+ 
+ static bool check_last_refill_time_interval(void)
+@@ -624,21 +627,21 @@
+ 	return res;
+ }
+ 
+-static void update_oom_low_mark_by_prio(struct mi_dynamic_page_pool *pool, int proc_idx)
++static int update_oom_low_mark_by_prio(struct mi_dynamic_page_pool *pool, int proc_idx)
+ {
+ 	bool is_vip = metis_vip_task(current);
+ 	int limit_percent;
+ 	int mark;
+ 
+ 	if (current->prio < MAX_RT_PRIO)
+-		limit_percent = pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_RT];
++		limit_percent = READ_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_RT]);
+ 	else if (is_vip)
+-		limit_percent = pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_VIP];
++		limit_percent = READ_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_VIP]);
+ 	else
+-		limit_percent = pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_DEFAULT];
++		limit_percent = READ_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[PRIO_DEFAULT]);
+ 
+ 	mark = pool->high_mark * limit_percent / 100;
+-	pool->oom_low_mark[proc_idx] = mark;
++	WRITE_ONCE(pool->oom_low_mark[proc_idx], mark);
+ 
+ 	if (pg_mi_mempool->config & DEBUG_LOG) {
+ 		char trace_buf[256] = {0};
+@@ -649,6 +652,7 @@
+ 			 (int)is_vip, mark);
+ 		tracing_mark_write(trace_buf);
+ 	}
++	return mark;
+ }
+ 
+ void mi_mempool_alloc_reclaim(void *unused, gfp_t gfp_mask, int order, int alloc_flags,
+@@ -658,7 +662,7 @@
+ 	int proc_idx;
+ 	int wmark_check_result = 0;
+ 	int dr_mark_ok = 0;
+-	int low_mark_suited = 0;
++	int low_mark_suited = 0, current_mark;
+ 	int sskey_thread = 0;
+ 	struct mi_dynamic_page_pool *pool;
+ 
+@@ -684,7 +688,7 @@
+ 	else
+ 		dr_mark_ok = atomic_read(&pool->count) > pool->direct_reclaim_mark;
+ 
+-	update_oom_low_mark_by_prio(pool, proc_idx);
++	current_mark = update_oom_low_mark_by_prio(pool, proc_idx);
+ 
+ 	if (pg_mi_mempool->config & DEBUG_LOG) {
+ 		char trace_buf[256] = {0};
+@@ -692,11 +696,11 @@
+ 		snprintf(trace_buf, sizeof(trace_buf),
+ 			 "I|%d|atomic_read(&pool->count): %d, pool->oom_low_mark[%d]: %d\n",
+ 			 current->pid, atomic_read(&pool->count), proc_idx,
+-			 pool->oom_low_mark[proc_idx]);
++			 current_mark);
+ 		tracing_mark_write(trace_buf);
+ 	}
+ 
+-	low_mark_suited = atomic_read(&pool->count) > pool->oom_low_mark[proc_idx];
++	low_mark_suited = atomic_read(&pool->count) > current_mark;
+ 	if (!low_mark_suited && order == 0 && proc_idx == system_server_id) {
+ 		if (strncmp(current->comm, "MiuiIntegratedM", 15) == 0 ||
+ 		    strncmp(current->comm, "SystemPressureC", 15) == 0) {
+@@ -787,6 +791,9 @@
+ 
+ 	spin_lock_irqsave(&proc_tree_lock, flags);
+ 	node = del_proc_node_by_pid_locked(p->pid);
++	for (i = 0; i < PID_WHITELIST_LEN; i++)
++		if (pid_whitelist[i] == p->pid)
++			invalid_pid_whitelist[i] = true;
+ 	spin_unlock_irqrestore(&proc_tree_lock, flags);
+ 	if (node) {
+ 		proc_node_free(node);
+@@ -794,12 +801,6 @@
+ 			pr_info("mi_mempool free_task comm=%s pid=%d", p->comm, p->pid);
+ 	}
+ 
+-	for (i = 0; i < PID_WHITELIST_LEN; i++) {
+-		if (pid_whitelist[i] == p->pid) {
+-			invalid_pid_whitelist[i] = true;
+-			break;
+-		}
+-	}
+ }
+ 
+ static int mi_mempool_refill_work(void *unused)
+@@ -983,6 +984,8 @@
+ 
+ 	for (i = 0; i < NUM_ORDERS; i++)
+ 		mi_dynamic_page_pool_destory(pg_mi_mempool->pools[i]);
++	kfree(pg_mi_mempool->pools);
++	pg_mi_mempool->pools = NULL;
+ }
+ 
+ ssize_t process_use_count_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+@@ -993,25 +996,25 @@
+ 
+ 	for (process_id = 0; process_id < TOTAL_WHITELIST_LEN; process_id++) {
+ 		if (process_id < COMM_WHITELIST_LEN) {
+-			ret += snprintf(buf + ret, PAGE_SIZE - ret, "comm:%s\n",
++			ret += sysfs_emit_at(buf, ret, "comm:%s\n",
+ 					comm_whitelist[process_id]);
+ 		} else {
+ 			int pid_idx = process_id - COMM_WHITELIST_LEN;
+ 
+ 			if (invalid_pid_whitelist[pid_idx])
+ 				continue;
+-			ret += snprintf(buf + ret, PAGE_SIZE - ret, "comm:pid-%d\n",
++			ret += sysfs_emit_at(buf, ret, "comm:pid-%d\n",
+ 					pid_whitelist[pid_idx]);
+ 		}
+ 		for (pool_id = 0; pool_id < NUM_ORDERS; pool_id++) {
+ 			pool = pg_mi_mempool->pools[pool_id];
+-			ret += snprintf(buf + ret, PAGE_SIZE - ret, "order-%d:%d %d %d %d %d\n",
++			ret += sysfs_emit_at(buf, ret, "order-%d:%d %d %d %d %d\n",
+ 					pool->order,
+ 					atomic_read(&pool->process_use_counts[process_id][PROCESS_RECLAIM_SUCCESS]),
+ 					atomic_read(&pool->process_use_counts[process_id][PROCESS_RECLAIM_FAILED]),
+ 					atomic_read(&pool->process_use_counts[process_id][PROCESS_OOM_SUCCESS]),
+ 					atomic_read(&pool->process_use_counts[process_id][PROCESS_OOM_FAILED]),
+-					pool->oom_low_mark[process_id]);
++					READ_ONCE(pool->oom_low_mark[process_id]));
+ 		}
+ 	}
+ 	return ret;
+@@ -1022,9 +1025,9 @@
+ 	int i, ret = 0;
+ 
+ 	for (i = 0; i < PID_WHITELIST_LEN; i++)
+-		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%d-%d ",
++		ret += sysfs_emit_at(buf, ret, "%d-%d ",
+ 				pid_whitelist[i], invalid_pid_whitelist[i]);
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, "\n");
++	ret += sysfs_emit_at(buf, ret, "\n");
+ 	return ret;
+ }
+ 
+@@ -1033,6 +1036,8 @@
+ {
+ 	int pid = 0, i, ret;
+ 	bool remove = (buf[0] == '-');
++	unsigned long flags;
++	int slot = -1;
+ 
+ 	ret = kstrtoint(remove ? buf + 1 : buf, 0, &pid);
+ 	if (ret < 0)
+@@ -1042,25 +1047,23 @@
+ 		return count;
+ 	}
+ 
+-	if (remove) {
+-		for (i = 0; i < PID_WHITELIST_LEN; i++) {
+-			if (pid_whitelist[i] == pid) {
+-				invalid_pid_whitelist[i] = true;
+-				break;
+-			}
+-		}
+-		return count;
+-	}
+-
++	spin_lock_irqsave(&proc_tree_lock, flags);
+ 	for (i = 0; i < PID_WHITELIST_LEN; i++) {
+ 		if (invalid_pid_whitelist[i]) {
+-			pid_whitelist[i] = pid;
+-			invalid_pid_whitelist[i] = false;
+-			pr_info("pid:%d\n", pid);
+-			return count;
++			if (slot < 0)
++				slot = i;
++		} else if (pid_whitelist[i] == pid) {
++			if (remove)
++				invalid_pid_whitelist[i] = true;
++			goto out;
+ 		}
+ 	}
+-	pr_err("mi_mempool pid_whitelist full! add pid:%d to whitelist failed!", pid);
++	if (!remove && slot >= 0) {
++		pid_whitelist[slot] = pid;
++		invalid_pid_whitelist[slot] = false;
++	}
++out:
++	spin_unlock_irqrestore(&proc_tree_lock, flags);
+ 	return count;
+ }
+ 
+@@ -1086,17 +1089,17 @@
+ 		high_pages += high_wmark_pages(zone);
+ 	}
+ 
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"# echo format: echo 'id threshold_mb' > direct_reclaim_threshold_mb\n");
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"# id = 0, modify try_to_free_pages_threshold, id = 1, modify direct_reclaim_threshold\n");
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"# if try_to_free_pages_threshold == -1, then use max(try_to_free_pages_threshold, min_plus_10mb)\n");
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"try_to_free_pages_threshold:%dmb\n", (int)ttfp_mb);
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"direct_reclaim_threshold:%dmb\n", dr_mb);
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret,
++	ret += sysfs_emit_at(buf, ret,
+ 			"min:%dmb, low:%dmb, high:%dmb, min_plus_10mb:%dmb\n",
+ 			min_pages >> 8, low_pages >> 8, high_pages >> 8,
+ 			(int)((min_pages + (10 * BYTES_PER_MB / PAGE_SIZE)) >> 8));
+@@ -1150,9 +1153,12 @@
+ 		pr_info("usage: total three levels, DEFAULT VIP RT");
+ 		return -EINVAL;
+ 	}
+-	pg_mi_mempool->reserved_memory_use_limit_percent[0] = v[0];
+-	pg_mi_mempool->reserved_memory_use_limit_percent[1] = v[1];
+-	pg_mi_mempool->reserved_memory_use_limit_percent[2] = v[2];
++	if (v[0] < 0 || v[0] > 100 || v[1] < 0 || v[1] > 100 ||
++	    v[2] < 0 || v[2] > 100)
++		return -EINVAL;
++	WRITE_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[0], v[0]);
++	WRITE_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[1], v[1]);
++	WRITE_ONCE(pg_mi_mempool->reserved_memory_use_limit_percent[2], v[2]);
+ 	return count;
+ }
+ 
+@@ -1177,15 +1183,15 @@
+ {
+ 	int ret = 0, pool_id = 0, order = 0, total_oom_count = 0;
+ 
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, "total_page_num: %d\n",
++	ret += sysfs_emit_at(buf, ret, "total_page_num: %d\n",
+ 			atomic_read(&pg_mi_mempool->total_page_num));
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, "last_refill: %lu %d %d\n",
++	ret += sysfs_emit_at(buf, ret, "last_refill: %lu %d %d\n",
+ 			atomic_long_read(&pg_mi_mempool->last_refill_time),
+ 			pg_mi_mempool->last_refill_count, pg_mi_mempool->history_refill_count);
+ 	for (; pool_id < NUM_ORDERS; pool_id++) {
+ 		struct mi_dynamic_page_pool *pool = pg_mi_mempool->pools[pool_id];
+ 
+-		ret += snprintf(buf + ret, PAGE_SIZE - ret, "order-%d: %d %d %d %d %d %d\n",
++		ret += sysfs_emit_at(buf, ret, "order-%d: %d %d %d %d %d %d\n",
+ 				pool->order,
+ 				atomic_read(&pool->count),
+ 				atomic_read(&pool->reclaim_use_count),
+@@ -1194,7 +1200,7 @@
+ 				pool->direct_reclaim_mark,
+ 				pool->high_mark);
+ 	}
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, "rb_tree: %d %d %d\n",
++	ret += sysfs_emit_at(buf, ret, "rb_tree: %d %d %d\n",
+ 			atomic_read(&pg_mi_mempool->whitelist_check_num),
+ 			pg_mi_mempool->proc_tree_size,
+ 			atomic_read(&pg_mi_mempool->proc_node_alloc_failure));
+@@ -1204,13 +1210,13 @@
+ 
+ 		total_oom_count += tmp;
+ 		if (!order)
+-			ret += snprintf(buf + ret, PAGE_SIZE - ret, "oom_use_failure_count: %d:%d",
++			ret += sysfs_emit_at(buf, ret, "oom_use_failure_count: %d:%d",
+ 					order, tmp);
+ 		else
+-			ret += snprintf(buf + ret, PAGE_SIZE - ret, " %d:%d", order, tmp);
++			ret += sysfs_emit_at(buf, ret, " %d:%d", order, tmp);
+ 	}
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, " %d\n", total_oom_count);
+-	ret += snprintf(buf + ret, PAGE_SIZE - ret, "system_server: %d %d\n",
++	ret += sysfs_emit_at(buf, ret, " %d\n", total_oom_count);
++	ret += sysfs_emit_at(buf, ret, "system_server: %d %d\n",
+ 			system_server_id, system_server_key_thread_low_mark);
+ 	return ret;
+ }
+diff --git a/mi_reclaim/mi_reclaim.c b/mi_reclaim/mi_reclaim.c
+--- a/mi_reclaim/mi_reclaim.c
++++ b/mi_reclaim/mi_reclaim.c
+@@ -717,7 +717,8 @@
+ 		if (kthread_should_stop())
+ 			break;
+ 
+-		if (!g_reclaim.refill_pending || !g_reclaim.refill_pool_refill_enable) {
++		/* Consume the queued wake even if cleanup disabled refill. */
++		if (!READ_ONCE(g_reclaim.refill_pending)) {
+ 			schedule();
+ 			continue;
+ 		}
+@@ -733,7 +734,8 @@
+ 			int batch = 0;
+ 			int i;
+ 
+-			for (i = 0; i < REFILL_BATCH_PAGES &&
++			for (i = 0; i < REFILL_BATCH_PAGES && !kthread_should_stop() &&
++			     READ_ONCE(g_reclaim.refill_pool_refill_enable) &&
+ 			     atomic_read(&g_reclaim.refill_pool.count) <
+ 			     g_reclaim.refill_pool.high_mark; i++) {
+ 				struct page *page = alloc_pages(REFILL_GFP_MASK, 0);
+@@ -781,7 +783,7 @@
+ 			unsigned long flags;
+ 
+ 			spin_lock_irqsave(&g_reclaim.refill_lock, flags);
+-			g_reclaim.refill_pending = false;
++			WRITE_ONCE(g_reclaim.refill_pending, false);
+ 			spin_unlock_irqrestore(&g_reclaim.refill_lock, flags);
+ 		}
+ 	}
+@@ -1012,7 +1014,7 @@
+ 		return;
+ 	if (migratetype > MIGRATE_MOVABLE)
+ 		return;
+-	if (!g_reclaim.free_pool.refill_enable)
++	if (!READ_ONCE(g_reclaim.free_pool.refill_enable))
+ 		return;
+ 
+ 	free_pages = zone_page_state(zone, NR_FREE_PAGES);
+@@ -1052,7 +1054,7 @@
+ 
+ 	if (!(g_reclaim.efficiency_flags & MI_EFF_REFILL_POOL))
+ 		return;
+-	if (!g_reclaim.refill_pool_refill_enable)
++	if (!READ_ONCE(g_reclaim.refill_pool_refill_enable))
+ 		return;
+ 	if (atomic_read(&g_reclaim.refill_pool.count) >= g_reclaim.refill_pool.low_mark)
+ 		return;
+@@ -1062,7 +1064,7 @@
+ 		spin_unlock_irqrestore(&g_reclaim.refill_lock, flags);
+ 		return;
+ 	}
+-	g_reclaim.refill_pending = true;
++	WRITE_ONCE(g_reclaim.refill_pending, true);
+ 	if (mi_reclaim_stats_flags & MI_STAT_REFILL_POOL)
+ 		atomic_inc(&g_reclaim.refill_wakeup_count);
+ 	spin_unlock_irqrestore(&g_reclaim.refill_lock, flags);
+@@ -1522,14 +1524,14 @@
+ static void sync_pool_refill_flags(unsigned int old_eff, unsigned int new_eff)
+ {
+ 	if ((old_eff & MI_EFF_REFILL_POOL) && !(new_eff & MI_EFF_REFILL_POOL))
+-		g_reclaim.refill_pool_refill_enable = false;
++		WRITE_ONCE(g_reclaim.refill_pool_refill_enable, false);
+ 	if ((old_eff & MI_EFF_FREE_POOL) && !(new_eff & MI_EFF_FREE_POOL))
+-		g_reclaim.free_pool.refill_enable = false;
++		WRITE_ONCE(g_reclaim.free_pool.refill_enable, false);
+ 
+ 	if (g_reclaim.efficiency_flags & MI_EFF_REFILL_POOL)
+-		g_reclaim.refill_pool_refill_enable = true;
++		WRITE_ONCE(g_reclaim.refill_pool_refill_enable, true);
+ 	if (g_reclaim.efficiency_flags & MI_EFF_FREE_POOL)
+-		g_reclaim.free_pool.refill_enable = true;
++		WRITE_ONCE(g_reclaim.free_pool.refill_enable, true);
+ }
+ 
+ /* Serialize pool controls. Neither the allocator hook nor the worker takes
+@@ -1638,6 +1640,7 @@
+ 						break;
+ 					refill_pool_add_page(page);
+ 					prefilled++;
++					cond_resched();
+ 				}
+ 				if (mi_reclaim_debug_flags)
+ 					pr_info("mi_reclaim: prefilled %d pages, total %d\n",
+@@ -1759,15 +1762,19 @@
+ 	if (strcmp(cmd, "refill_enable") == 0) {
+ 		bool en = (val != 0);
+ 
+-		g_reclaim.refill_pool_refill_enable = en;
+-		g_reclaim.free_pool.refill_enable = en;
++		if (en && (kasan_enabled() || !has_enough_mem_for_free_pool()))
++			return -EOPNOTSUPP;
++		WRITE_ONCE(g_reclaim.refill_pool_refill_enable, en);
++		WRITE_ONCE(g_reclaim.free_pool.refill_enable, en);
+ 		if (mi_reclaim_debug_flags & MI_DBG_EFFICIENCY)
+ 			pr_info("mi_reclaim efficiency: refill_enable set to %d\n", val);
+ 		return count;
+ 	}
+ 
+ 	if (strcmp(cmd, "refill_pool_refill_enable") == 0) {
+-		g_reclaim.refill_pool_refill_enable = (val != 0);
++		if (val && kasan_enabled())
++			return -EOPNOTSUPP;
++		WRITE_ONCE(g_reclaim.refill_pool_refill_enable, (val != 0));
+ 		if (mi_reclaim_debug_flags & MI_DBG_EFFICIENCY)
+ 			pr_info("mi_reclaim efficiency: refill_pool_refill_enable set to %d\n",
+ 				val);
+@@ -1775,7 +1782,9 @@
+ 	}
+ 
+ 	if (strcmp(cmd, "free_pool_refill_enable") == 0) {
+-		g_reclaim.free_pool.refill_enable = (val != 0);
++		if (val && !has_enough_mem_for_free_pool())
++			return -EOPNOTSUPP;
++		WRITE_ONCE(g_reclaim.free_pool.refill_enable, (val != 0));
+ 		if (mi_reclaim_debug_flags & MI_DBG_EFFICIENCY)
+ 			pr_info("mi_reclaim efficiency: free_pool_refill_enable set to %d\n",
+ 				val);
+@@ -1987,9 +1996,10 @@
+ 	APPEND_LINE(buf, len, "  echo \"efficiency <flags>\" > info\n");
+ 	APPEND_LINE(buf, len, "    flags: 0x01=refill_pool, 0x02=free_pool, 0x04=skip_throttle\n");
+ 	APPEND_LINE(buf, len, "           0x08=file_scan, 0x10=proc_exit, 0x20=balance_file\n");
+-	APPEND_LINE(buf, len, "    example: echo \"efficiency 0xfe\" > info\n\n");
++	APPEND_LINE(buf, len, "    example: echo \"efficiency 0x3f\" > info\n\n");
+ 	APPEND_LINE(buf, len, "  echo \"debug <flags>\" > info\n");
+ 	APPEND_LINE(buf, len, "    flags: 0x1=global, 0x2=efficiency, 0x4=trace\n\n");
++	APPEND_LINE(buf, len, "  cat proc_stats\n");
+ 	APPEND_LINE(buf, len, "  echo \"stats <flags>\" > info\n");
+ 	APPEND_LINE(buf, len, "    flags: 0x01=refill_pool, 0x02=skip_throttle, 0x04=file_scan\n");
+ 	APPEND_LINE(buf, len, "           0x08=global, 0x10=important_proc\n");
+@@ -2059,7 +2069,7 @@
+ 	APPEND_LINE(buf, len, "    example: echo \"100\" > event\n\n");
+ 	APPEND_LINE(buf, len, "  Special values (low 4 bits):\n");
+ 	APPEND_LINE(buf, len, "    0x1=RECLAIM_FILE, 0x2=RECLAIM_ANON\n");
+-	APPEND_LINE(buf, len, "    example: echo \"257\" > event  (100MB + FILE flag)\n\n");
++	APPEND_LINE(buf, len, "    example: echo \"101\" > event  (100MB + FILE flag)\n\n");
+ 
+ 	APPEND_LINE(buf, len, "[pid Node Commands]\n");
+ 	APPEND_LINE(buf, len, "  echo \"+<pid>\" > pid    - Add pid to important list\n");
+diff --git a/mi_thermal_interface/mi_thermal_interface.c b/mi_thermal_interface/mi_thermal_interface.c
+--- a/mi_thermal_interface/mi_thermal_interface.c
++++ b/mi_thermal_interface/mi_thermal_interface.c
+@@ -180,8 +180,9 @@
+ 	struct cpufreq_device *cpufreq_dev;
+ 	unsigned int level = 0;
+ 
++	mutex_lock(&cpufreq_list_lock);
+ 	list_for_each_entry(cpufreq_dev, &cpufreq_dev_list, node) {
+-		if (cpufreq_dev->id == cpu) {
++		if (cpu < nr_cpu_ids && cpumask_test_cpu(cpu, cpufreq_dev->policy->related_cpus)) {
+ 			for (level = 0; level <= cpufreq_dev->max_level; level++) {
+ 				unsigned int target_freq = cpufreq_dev->freq_table[level].frequency;
+ 
+@@ -193,6 +194,7 @@
+ 			break;
+ 		}
+ 	}
++	mutex_unlock(&cpufreq_list_lock);
+ }
+ 
+ static unsigned int find_next_max(struct cpufreq_frequency_table *table,
+@@ -213,12 +215,16 @@
+ 	int cpu, ret;
+ 	struct cpufreq_policy *policy;
+ 	struct freq_qos_request *req;
++	cpumask_t seen;
+ 
++	cpumask_clear(&seen);
+ 	for_each_possible_cpu(cpu) {
+ 		unsigned int i;
+ 		unsigned int freq;
+ 		struct cpufreq_device *cpufreq_dev;
+ 
++		if (cpumask_test_cpu(cpu, &seen))
++			continue;
+ 		req = &per_cpu(qos_req, cpu);
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (!policy) {
+@@ -228,16 +234,21 @@
+ 		}
+ 		printk(KERN_ERR "%s cpu=%d\n", __func__, cpu);
+ 
++		cpumask_or(&seen, &seen, policy->related_cpus);
+ 		i = cpufreq_table_count_valid_entries(policy);
+ 		if (!i) {
+ 			pr_debug("%s: CPUFreq table not found or has no valid entries\n",
+ 				 __func__);
++			cpufreq_cpu_put(policy);
+ 			return -ENODEV;
+ 		}
+ 
+ 		cpufreq_dev = kzalloc(sizeof(*cpufreq_dev), GFP_KERNEL);
+-		if (!cpufreq_dev)
++		if (!cpufreq_dev) {
++			cpufreq_cpu_put(policy);
++			kfree(cpufreq_dev);
+ 			return -ENOMEM;
++		}
+ 
+ 		cpufreq_dev->policy = policy;
+ 		cpufreq_dev->qos_req = req;
+@@ -249,8 +260,11 @@
+ 		cpufreq_dev->freq_table = kmalloc_array(i,
+ 							sizeof(*cpufreq_dev->freq_table),
+ 							GFP_KERNEL);
+-		if (!cpufreq_dev->freq_table)
++		if (!cpufreq_dev->freq_table) {
++			cpufreq_cpu_put(policy);
++			kfree(cpufreq_dev);
+ 			return -ENOMEM;
++		}
+ 
+ 		/* Fill freq-table in descending order of frequencies */
+ 		for (i = 0, freq = -1; i <= cpufreq_dev->max_level; i++) {
+@@ -270,6 +284,9 @@
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__,
+ 			       ret);
++			kfree(cpufreq_dev->freq_table);
++			kfree(cpufreq_dev);
++			cpufreq_cpu_put(policy);
+ 			return ret;
+ 		}
+ 		mutex_lock(&cpufreq_list_lock);
+@@ -283,12 +300,15 @@
+ {
+ 	struct cpufreq_device *priv, *tmp;
+ 
++	mutex_lock(&cpufreq_list_lock);
+ 	list_for_each_entry_safe(priv, tmp, &cpufreq_dev_list, node) {
+ 		freq_qos_remove_request(priv->qos_req);
++		cpufreq_cpu_put(priv->policy);
+ 		list_del(&priv->node);
+ 		kfree(priv->freq_table);
+ 		kfree(priv);
+ 	}
++	mutex_unlock(&cpufreq_list_lock);
+ }
+ 
+ static void parse_common_sysfs_node(struct device_node *np)
+@@ -856,7 +876,8 @@
+ 		return -1;
+ 	}
+ 
+-	sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "screen_state");
++	if (mi_thermal_dev.dev)
++		sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "screen_state");
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -962,11 +983,16 @@
+ 			}
+ 		}
+ 	}
++	if (thermal_sd)
++		kernfs_put(thermal_sd);
++	if (class_sd)
++		kernfs_put(class_sd);
+ 	if (!mi_thermal_dev.class && cls) {
+ 		mi_thermal_dev.class = cls;
+ 		mi_thermal_dev.dev = device_create(mi_thermal_dev.class, NULL,
+-						   'H', NULL, "thermal_message");
+-		if (!mi_thermal_dev.dev) {
++						   0, NULL, "thermal_message");
++		if (IS_ERR_OR_NULL(mi_thermal_dev.dev)) {
++			mi_thermal_dev.dev = NULL;
+ 			pr_err("%s create device dev err\n", __func__);
+ 			return;
+ 		}
+@@ -997,8 +1023,9 @@
+ 	}
+ 	if (mi_thermal_dev.dev)
+ 		sysfs_remove_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
+-	if (mi_thermal_dev.class) {
+-		device_destroy(mi_thermal_dev.class, 'H');
++	if (mi_thermal_dev.dev) {
++		device_unregister(mi_thermal_dev.dev);
++		mi_thermal_dev.dev = NULL;
+ 		mi_thermal_dev.class = NULL;
+ 	}
+ }
+@@ -1035,11 +1062,16 @@
+ 			}
+ 		}
+ 	}
++	if (thermal_sd)
++		kernfs_put(thermal_sd);
++	if (class_sd)
++		kernfs_put(class_sd);
+ 	if (!mi_powersave_dev.class && cls) {
+ 		mi_powersave_dev.class = cls;
+ 		mi_powersave_dev.dev = device_create(mi_powersave_dev.class, NULL,
+-						     'H', NULL, "power_save");
+-		if (!mi_powersave_dev.dev) {
++						     0, NULL, "power_save");
++		if (IS_ERR_OR_NULL(mi_powersave_dev.dev)) {
++			mi_powersave_dev.dev = NULL;
+ 			pr_err("%s create device dev err\n", __func__);
+ 			return;
+ 		}
+@@ -1057,8 +1089,9 @@
+ 	printk(KERN_ERR "%s:destroy_mi_powersave_node", __func__);
+ 	if (mi_powersave_dev.dev)
+ 		sysfs_remove_group(&mi_powersave_dev.dev->kobj, &mi_powersave_dev.attrs);
+-	if (mi_powersave_dev.class) {
+-		device_destroy(mi_powersave_dev.class, 'H');
++	if (mi_powersave_dev.dev) {
++		device_unregister(mi_powersave_dev.dev);
++		mi_powersave_dev.dev = NULL;
+ 		mi_powersave_dev.class = NULL;
+ 	}
+ }
+@@ -1066,7 +1099,8 @@
+ #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+ static void usb_online_work(struct work_struct *work)
+ {
+-	sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "usb_online");
++	if (mi_thermal_dev.dev)
++		sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "usb_online");
+ }
+ #endif
+ 
+@@ -1074,13 +1108,6 @@
+ {
+ 	int result;
+ 
+-#if IS_ENABLED(CONFIG_MI_DISP_NOTIFIER)
+-	sm.thermal_notifier.notifier_call = screen_state_for_thermal_callback;
+-	result = mi_disp_register_client(&sm.thermal_notifier);
+-	if (result < 0)
+-		printk(KERN_ERR "Thermal: register screen state callback failed\n");
+-#endif
+-
+ 	cpu_thermal_init();
+ 	result = of_parse_thermal_message();
+ 	if (result)
+@@ -1094,6 +1121,14 @@
+ 		       __func__, result);
+ 	create_mi_powersave_node();
+ 
++#if IS_ENABLED(CONFIG_MI_DISP_NOTIFIER)
++	sm.thermal_notifier.notifier_call = screen_state_for_thermal_callback;
++	result = mi_disp_register_client(&sm.thermal_notifier);
++	if (result < 0)
++		printk(KERN_ERR "Thermal: register screen state callback failed\n");
++#endif
++
++
+ #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
+ 	INIT_DELAYED_WORK(&mi_thermal_dev.work, usb_online_work);
+ 	usb_state.psy_nb.notifier_call = usb_online_callback;
+diff --git a/migt/game_load.c b/migt/game_load.c
+--- a/migt/game_load.c
++++ b/migt/game_load.c
+@@ -292,7 +292,9 @@
+ 		for_each_cpu(cpu, &cluster_cpumask[cid]) {
+ 			struct glk_cpu_load *info = &per_cpu(load_info, cpu);
+ 			u64 v;
++			unsigned long flags;
+ 
++			spin_lock_irqsave(&info->lock, flags);
+ 			v = info->items[0].cur;
+ 			info->items[0].cur = 0;
+ 			info->items[0].prev = v;
+@@ -328,6 +330,7 @@
+ 			info->items[6].cur = 0;
+ 			info->items[6].prev = v;
+ 			loads[6] += v;
++			spin_unlock_irqrestore(&info->lock, flags);
+ 		}
+ 
+ 		chosen = (policy_sel >= 0 && policy_sel <= 4) ?
+@@ -674,7 +677,7 @@
+ 			for_each_cpu(cpu, &cluster_cpumask[cid])
+ 				loads[cid][i] += per_cpu(load_info, cpu).items[i].total;
+ 			if (cnt != PAGE_SIZE)
+-				cnt += snprintf(buf + cnt, PAGE_SIZE - cnt, "%llu ",
++				cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%llu ",
+ 						loads[cid][i] / 1000000ULL);
+ 		}
+ 	}
+@@ -688,7 +691,7 @@
+ 					freqs[cid][j] += st->cnt[j];
+ 			}
+ 			if (freqs[cid][j] && cnt != PAGE_SIZE)
+-				cnt += snprintf(buf + cnt, PAGE_SIZE - cnt,
++				cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+ 						"%d %d %llu ", cid, j,
+ 						freqs[cid][j]);
+ 		}
+@@ -740,7 +743,6 @@
+ void game_load_exit(void)
+ {
+ 	game_load_has_init = false;
+-	unregister_trace_android_vh_map_util_freq(set_next_freq, NULL);
+ 	unregister_oem_freq_hook();
+ 	if (game_load_header)
+ 		unregister_sysctl_table(game_load_header);
+diff --git a/migt/migt_core.c b/migt/migt_core.c
+--- a/migt/migt_core.c
++++ b/migt/migt_core.c
+@@ -73,11 +73,21 @@
+ static unsigned int migt_ms = 50;
+ module_param(migt_ms, uint, 0644);
+ 
++static int set_positive_uint(const char *buf, const struct kernel_param *kp)
++{
++	return param_set_uint_minmax(buf, kp, 1, INT_MAX);
++}
++
++static const struct kernel_param_ops positive_uint_ops = {
++	.set = set_positive_uint,
++	.get = param_get_uint,
++};
++
+ static unsigned int migt_thresh = 18;
+-module_param(migt_thresh, uint, 0644);
++module_param_cb(migt_thresh, &positive_uint_ops, &migt_thresh, 0644);
+ 
+ static unsigned int itask_detect_interval = 5000;
+-module_param(itask_detect_interval, uint, 0644);
++module_param_cb(itask_detect_interval, &positive_uint_ops, &itask_detect_interval, 0644);
+ 
+ static unsigned int over_thresh_count;
+ module_param(over_thresh_count, uint, 0644);
+@@ -422,15 +432,18 @@
+ 
+ 	ret = update_policy_online(1);
+ 	core_ctl_set_boost(false);
+-
+ 	if (ret) {
++		/* An offline cluster may have lost its leader. Drop stale MIN
++		 * requests directly instead of re-arming boost on idle CPUs.
++		 */
++		cpus_read_lock();
+ 		for_each_possible_cpu(cpu) {
+-			if (per_cpu(qos_req_min, cpu).pnode.prio == 0) {
+-				core_ctl_set_boost(true);
+-				queue_delayed_work(migt_wq, &migt_rem, 15 * HZ);
+-				break;
+-			}
++			struct freq_qos_request *req = &per_cpu(qos_req_min, cpu);
++
++			if (freq_qos_request_active(req) && READ_ONCE(req->pnode.prio) > 0)
++				freq_qos_update_request(req, 0);
+ 		}
++		cpus_read_unlock();
+ 	}
+ 
+ 	vip_task_schedboost = 0;
+@@ -571,54 +584,59 @@
+ 
+ static int set_migt_freq(const char *buf, const struct kernel_param *kp)
+ {
+-	int i, ntokens = 0;
+-	unsigned int cpu, freq;
+-	const char *cp = buf;
+-	bool is_ceiling;
+-	size_t len = strlen(kp->name);
++	unsigned int cpu, freq, values[NR_CPUS];
++	cpumask_t changed;
++	char *str, *pos, *token;
+ 	bool enabled = false;
++	bool is_ceiling = strstr(kp->name, "migt_ceiling_freq") != NULL;
++	int ret = -EINVAL;
+ 
+-	(void)strnstr(kp->name, "migt_freq", len);
+-	is_ceiling = !!strnstr(kp->name, "migt_ceiling_freq", len);
+-
+-	while ((cp = strpbrk(cp + 1, " :")))
+-		ntokens++;
+-
+-	if (!ntokens) {
+-		if (sscanf(buf, "%u\n", &freq) != 1)
+-			return -EINVAL;
++	if (!buf || !*buf)
++		return -EINVAL;
++	str = kstrdup(buf, GFP_KERNEL);
++	if (!str)
++		return -ENOMEM;
++	pos = strim(str);
++	cpumask_clear(&changed);
++	if (!strchr(pos, ':')) {
++		if (kstrtouint(pos, 10, &freq))
++			goto out;
+ 		for_each_possible_cpu(cpu) {
+-			if (is_ceiling)
+-				per_cpu(migt_info, cpu).ceiling_freq = freq;
+-			else
+-				per_cpu(migt_info, cpu).boost_freq = freq;
++			values[cpu] = freq;
++			cpumask_set_cpu(cpu, &changed);
+ 		}
+ 	} else {
+-		if (!(ntokens & 1))
+-			return -EINVAL;
+-		cp = buf;
+-		for (i = 0; i < ntokens; i += 2) {
+-			if (sscanf(cp, "%u:%u", &cpu, &freq) != 2)
+-				return -EINVAL;
+-			if (cpu >= num_possible_cpus())
+-				return -EINVAL;
+-			if (is_ceiling)
+-				per_cpu(migt_info, cpu).ceiling_freq = freq;
+-			else
+-				per_cpu(migt_info, cpu).boost_freq = freq;
+-			cp = strchr(cp, ' ');
+-			cp++;
++		while ((token = strsep(&pos, " \t"))) {
++			char *number;
++
++			if (!*token)
++				continue;
++			number = strsep(&token, ":");
++			if (!token || kstrtouint(number, 10, &cpu) ||
++			    cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
++			    kstrtouint(token, 10, &values[cpu]))
++				goto out;
++			cpumask_set_cpu(cpu, &changed);
+ 		}
+ 	}
+ 
++	/* Commit only after every CPU and frequency has been parsed. */
+ 	for_each_possible_cpu(cpu) {
+-		if (per_cpu(migt_info, cpu).boost_freq) {
+-			enabled = true;
+-			break;
++		struct migt_boost_info *info = &per_cpu(migt_info, cpu);
++
++		if (cpumask_test_cpu(cpu, &changed)) {
++			if (is_ceiling)
++				WRITE_ONCE(info->ceiling_freq, values[cpu]);
++			else
++				WRITE_ONCE(info->boost_freq, values[cpu]);
+ 		}
++		enabled |= !!READ_ONCE(info->boost_freq);
+ 	}
+-	migt_enabled = enabled;
+-	return 0;
++	WRITE_ONCE(migt_enabled, enabled);
++	ret = 0;
++out:
++	kfree(str);
++	return ret;
+ }
+ 
+ static int get_migt_freq(char *buf, const struct kernel_param *kp)
+@@ -635,9 +653,9 @@
+ 				    per_cpu(migt_info, cpu).ceiling_freq :
+ 				    per_cpu(migt_info, cpu).boost_freq;
+ 
+-		cnt += snprintf(buf + cnt, PAGE_SIZE - cnt, "%d:%u ", cpu, freq);
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%d:%u ", cpu, freq);
+ 	}
+-	cnt += snprintf(buf + cnt, PAGE_SIZE - cnt, "\n");
++	cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "\n");
+ 	return cnt;
+ }
+ 
+@@ -666,6 +684,9 @@
+ 	}
+ 
+ 	p = get_pid_task(pid, PIDTYPE_PID);
++	put_pid(pid);
++	if (!p)
++		return -ESRCH;
+ 	len = strlen(kp->name);
+ 
+ 	if (strnstr(kp->name, "add_vip_group", len))
+@@ -677,7 +698,7 @@
+ 		user_set_game_ip(p, false);
+ 	}
+ 
+-	put_pid(pid);
++	put_task_struct(p);
+ 	return 0;
+ }
+ 
+@@ -734,9 +755,9 @@
+ 				continue;
+ 			if (!mi_vip_task(t))
+ 				continue;
+-			cnt += snprintf(buf + cnt, PAGE_SIZE - cnt, "%5d,%16s ",
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%5d,%16s ",
+ 					t->pid, t->comm);
+-			cnt += snprintf(buf + cnt, PAGE_SIZE - cnt, "%s %c\n",
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%s %c\n",
+ 					task_role_str(t),
+ 					mi_vip_task(t) ? 'v' : 'c');
+ 		}
+@@ -1135,9 +1156,10 @@
+ 	return 0;
+ }
+ 
++static bool migt_ready;
+ static int migt_open(struct inode *inode, struct file *file)
+ {
+-	return 0;
++	return smp_load_acquire(&migt_ready) ? 0 : -EAGAIN;
+ }
+ 
+ static int migt_release(struct inode *inode, struct file *file)
+@@ -1219,8 +1241,7 @@
+ {
+ 	int ret, cpu;
+ 
+-	migt_sched_init();
+-	game_load_init();
++	bool notifier_registered = false;
+ 
+ 	ret = migt_freq_qos_request_init_first();
+ 	if (ret) {
+@@ -1228,7 +1249,8 @@
+ 		ret = cpufreq_register_notifier(&init_freq_qos_notifier,
+ 						CPUFREQ_POLICY_NOTIFIER);
+ 		if (ret)
+-			goto err_notifier;
++			return ret;
++		notifier_registered = true;
+ 	}
+ 
+ 	hrtimer_init(&hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+@@ -1271,11 +1293,19 @@
+ 		info->max_freq = INT_MAX;
+ 	}
+ 
++	/* No fallible prerequisites after publishing scheduler callbacks. */
++	ret = migt_sched_init();
++	if (ret) {
++		misc_deregister(&migt_misc);
++		goto err_misc;
++	}
++	game_load_init();
+ 	migt_sched_enable = migt_enable;
+ 	register_mi_sched_enable(0, migt_enable);
+ 	register_sched_load_update_hook(0, migt_hook);
+ 	register_mi_find_energy_efficient_cpu(0, find_energy_hook);
+ 	register_mi_walt_get_indicies(0, walt_get_indicies_hook);
++	smp_store_release(&migt_ready, true);
+ 	return 0;
+ 
+ err_misc:
+@@ -1289,6 +1319,10 @@
+ 	flush_workqueue(migt_wq);
+ 	destroy_workqueue(migt_wq);
+ err_wq:
++	if (notifier_registered) {
++		cpufreq_unregister_notifier(&init_freq_qos_notifier, CPUFREQ_POLICY_NOTIFIER);
++		cancel_work_sync(&finish_freq_qos_work);
++	}
+ 	for_each_present_cpu(cpu) {
+ 		struct freq_qos_request *req;
+ 
+@@ -1299,11 +1333,6 @@
+ 		if (freq_qos_request_active(req))
+ 			freq_qos_remove_request(req);
+ 	}
+-err_notifier:
+-	cpufreq_unregister_notifier(&init_freq_qos_notifier,
+-				    CPUFREQ_POLICY_NOTIFIER);
+-	game_load_exit();
+-	migt_sched_exit();
+ 	return ret;
+ }
+ 
+@@ -1346,7 +1375,7 @@
+ }
+ 
+ module_init(migt_init);
+-module_exit(migt_exit);
++/* Hooks shared with Metis and FPSGO are live for the lifetime of the kernel. */
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Xiaomi MIGT Performance Module");
+diff --git a/migt/migt_sched.c b/migt/migt_sched.c
+--- a/migt/migt_sched.c
++++ b/migt/migt_sched.c
+@@ -498,12 +498,11 @@
+ 		int i, sup_idx = 0;
+ 
+ 		set_current_state(TASK_INTERRUPTIBLE);
+-		if (!migt_has_work_todo) {
++		if (!READ_ONCE(migt_has_work_todo) && !kthread_should_stop())
+ 			schedule();
+-			if (kthread_should_stop())
+-				break;
+-		}
+-		set_current_state(TASK_RUNNING);
++		__set_current_state(TASK_RUNNING);
++		if (kthread_should_stop())
++			break;
+ 
+ 		if (!work->uid) {
+ 			migt_has_work_todo = 0;
+@@ -554,7 +553,7 @@
+ 			struct task_struct *owner = mi_tsk->owner;
+ 			struct mi_task_struct *cur_mi;
+ 
+-			if (!owner)
++			if (!owner || count >= ARRAY_SIZE(user_array))
+ 				break;
+ 			if (!refcount_inc_not_zero(&owner->usage))
+ 				continue;
+@@ -596,11 +595,6 @@
+ 				user_array[count].key = cur_mi->migt.wake_render;
+ 				if (need_reset_runtime_everytime || force_reset_runtime)
+ 					cur_mi->migt.fps_mexec = 0;
+-				if (count >= MAX_MIGT_TASKS - 1) {
+-					pr_err("migt-gtc: too many VIP task\n");
+-					count = MAX_MIGT_TASKS - 1;
+-					break;
+-				}
+ 				count++;
+ 			} else {
+ 				clean_gt_task_flag(cur_mi);
+@@ -829,11 +823,11 @@
+ 	    now - mi_tsk->enqueue_tm > (u64)task_enqueue_time_toolong * 1000000ULL)
+ 		return false;
+ 
+-	if (next_cpu == NR_CPUS - 1 && !game_super_task(p) &&
++	if (next_cpu == cpumask_last(cpu_possible_mask) && !game_super_task(p) &&
+ 	    stask_prefer_cluster == BIG_CLUSTER)
+ 		return true;
+ 
+-	if (next_cpu == NR_CPUS - 1 && !is_render_thread(p) &&
++	if (next_cpu == cpumask_last(cpu_possible_mask) && !is_render_thread(p) &&
+ 	    render_prefer_cluster == BIG_CLUSTER)
+ 		return true;
+ 
+@@ -1120,7 +1114,8 @@
+ 	unregister_game_migt_should_skip_affinity_task_hook();
+ 	unregister_game_migt_group_dep_hook();
+ 
+-	unregister_sysctl_table(migt_sched_header);
++	if (migt_sched_header)
++		unregister_sysctl_table(migt_sched_header);
+ 	migt_sched_header = NULL;
+ 
+ 	if (!IS_ERR_OR_NULL(migt_thread))
+diff --git a/mitee/bench.c b/mitee/bench.c
+--- a/mitee/bench.c
++++ b/mitee/bench.c
+@@ -43,7 +43,7 @@
+ #define OPTEE_BENCH_ARMV8_PMUSERENR_CR (1 << 2) /* CCNT read enable */
+ 
+ struct optee_ts_global *optee_bench_ts_global;
+-struct rw_semaphore optee_bench_ts_rwsem;
++DECLARE_RWSEM(optee_bench_ts_rwsem);
+ 
+ #ifdef CONFIG_XRING_OPTEE_BENCHMARK
+ static inline u64 armv8pmu_pmcr_read(void)
+diff --git a/mitee/call.c b/mitee/call.c
+--- a/mitee/call.c
++++ b/mitee/call.c
+@@ -10,6 +10,7 @@
+ #include <crypto/rng.h>
+ #include <crypto/sha2.h>
+ #include <linux/device.h>
++#include <linux/file.h>
+ #include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/mm.h>
+@@ -165,6 +166,7 @@
+ static int auth_ca_name(void)
+ {
+ 	char *ca_path = NULL;
++	struct file *exe;
+ 	char tpath[512];
+ 	const char *white_list[] = {
+ 		"/vendor/bin",
+@@ -174,9 +176,17 @@
+ 	int index = 0;
+ 
+ 	memset(tpath, 0, sizeof(tpath));
+-	if (!current->active_mm || !current->active_mm->exe_file)
++	if (!current->mm)
+ 		return 0;
+-	ca_path = d_path(&(current->active_mm->exe_file->f_path), tpath, 512);
++	rcu_read_lock();
++	exe = rcu_dereference(current->mm->exe_file);
++	if (!exe || !get_file_rcu(exe)) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++	rcu_read_unlock();
++	ca_path = d_path(&exe->f_path, tpath, sizeof(tpath));
++	fput(exe);
+ 	if (IS_ERR(ca_path)) {
+ 		pr_err("fail to auth ca path: %ld\n", PTR_ERR(ca_path));
+ 		return -1;
+@@ -215,6 +225,8 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (arg->num_params > MITEE_MSG_MAX_NUM_PARAMS - 2)
++		return -EINVAL;
+ 	/* +2 for the meta parameters added below */
+ 	sz = OPTEE_MSG_GET_ARG_SIZE(arg->num_params + 2);
+ 	msg_arg = kzalloc(sz, GFP_KERNEL);
+@@ -339,6 +351,8 @@
+ 	size_t sz = OPTEE_MSG_GET_ARG_SIZE(arg->num_params);
+ 	int rc;
+ 
++	if (arg->num_params > MITEE_MSG_MAX_NUM_PARAMS)
++		return -EINVAL;
+ 	mitee_bench_timestamp(arg->session, "optee_invoke_func enter");
+ 
+ 	/* Check that the session is valid */
+diff --git a/mitee/core.c b/mitee/core.c
+--- a/mitee/core.c
++++ b/mitee/core.c
+@@ -49,7 +49,9 @@
+  * 7. Initialization and Uninstallation of Mitee Driver
+  */
+ 
+-struct mutex tee_mutex;
++static DEFINE_MUTEX(tee_mutex);
++static bool mitee_ready;
++static bool mitee_serialized;
+ static struct optee *optee_svc;
+ 
+ #if IS_ENABLED(CONFIG_XRING_MITEE_CMDLINE_SUPPORT)
+@@ -77,10 +79,17 @@
+ 	struct tee_device *teedev = ctx->teedev;
+ 	struct optee *optee = tee_get_drvdata(teedev);
+ 
++	if (!smp_load_acquire(&mitee_ready))
++		return -EAGAIN;
+ 	ctxdata = kzalloc(sizeof(*ctxdata), GFP_KERNEL);
+ 	if (!ctxdata)
+ 		return -ENOMEM;
+ 
++	mutex_init(&ctxdata->mutex);
++	INIT_LIST_HEAD(&ctxdata->sess_list);
++
++	ctx->cap_memref_null = cap_memref_null;
++	ctx->data = ctxdata;
+ 	if (teedev == optee->supp_teedev) {
+ 		bool busy = true;
+ 
+@@ -88,7 +97,6 @@
+ 		if (!optee->supp.ctx) {
+ 			busy = false;
+ 			optee->supp.ctx = ctx;
+-			atomic_set((atomic_t *)&optee->rpc_flags, 0);
+ 		}
+ 		mutex_unlock(&optee->supp.mutex);
+ 		if (busy) {
+@@ -97,11 +105,6 @@
+ 			return -EBUSY;
+ 		}
+ 	}
+-	mutex_init(&ctxdata->mutex);
+-	INIT_LIST_HEAD(&ctxdata->sess_list);
+-
+-	ctx->cap_memref_null = cap_memref_null;
+-	ctx->data = ctxdata;
+ 	return 0;
+ }
+ 
+@@ -140,6 +143,12 @@
+ 		destroy_workqueue(optee->scan_bus_wq);
+ 		optee->scan_bus_wq = NULL;
+ 	}
++}
++
++static void optee_disconnect_supp(struct tee_context *ctx)
++{
++	struct optee *optee = tee_get_drvdata(ctx->teedev);
++
+ 	optee_supp_release(&optee->supp);
+ }
+ 
+@@ -184,6 +193,7 @@
+ 	rc = of_property_read_u32_array(node, MITEE_CORE_ID, cpu, cpus_num);
+ 	if (rc) {
+ 		pr_err("read dts failed(%d): %s\n", rc, MITEE_CORE_ID);
++		kfree(cpu);
+ 		return rc;
+ 	}
+ 
+@@ -194,6 +204,7 @@
+ 		cpumask_set_cpu(cpu[i], cpus_allowed);
+ 	}
+ 
++	kfree(cpu);
+ 	if (bind_core_mask != -1) {
+ 		cpumask_clear(cpus_allowed);
+ 
+@@ -228,12 +239,14 @@
+ 	rc = mitee_get_cpu_allows(dev_node, &optee->cpus_allowed);
+ 	if (rc) {
+ 		pr_err("get cpu allowed failed: %s\n", MITEE_COMPATIBLE);
++		of_node_put(dev_node);
+ 		return rc;
+ 	}
+ 
+ 	optee->workers_count = 2;
+ 
+ 	rc = mitee_get_comm_ops(dev_node, &optee->comm_ops);
++	of_node_put(dev_node);
+ 	if (rc) {
+ 		pr_err("mitee get comm ops failed: %s\n", MITEE_COMPATIBLE);
+ 		return rc;
+@@ -390,7 +403,7 @@
+ 	rc = optee->comm_ops->call(&args.common);
+ 	if (rc) {
+ 		pr_err("Unexpected error %d", rc);
+-		return NULL;
++		return ERR_PTR(-EIO);
+ 	}
+ 
+ 	if (args.out.cached != OPTEE_SMC_SHM_CACHED) {
+@@ -400,6 +413,8 @@
+ 
+ 	begin = roundup(args.out.paddr, PAGE_SIZE);
+ 	end = rounddown(args.out.paddr + args.out.size, PAGE_SIZE);
++	if (end <= begin)
++		return ERR_PTR(-EINVAL);
+ 	paddr = begin;
+ 	size = end - begin;
+ 
+@@ -478,6 +493,8 @@
+ 	uint32_t id = 0;
+ 	bool found = 0;
+ 
++	if (msg_arg->num_params > MITEE_MSG_MAX_NUM_PARAMS)
++		return -EINVAL;
+ 	down(&optee->sem);
+ 
+ 	for (id = 0; id < optee->workers_count; id++) {
+@@ -504,6 +521,7 @@
+ 	}
+ 
+ 	if (!found) {
++		rc = -EIO;
+ 		pr_err("%s:found idle mitee worker failed\n", __func__);
+ 		goto err_sem;
+ 
+@@ -787,6 +805,7 @@
+ 	.get_version = optee_get_version,
+ 	.open = optee_open,
+ 	.release = optee_release_supp,
++	.disconnect = optee_disconnect_supp,
+ 	.supp_recv = optee_supp_recv,
+ 	.supp_send = optee_supp_send,
+ 	.shm_register = optee_shm_register, /* same as for clnt ops */
+@@ -830,17 +849,24 @@
+ 	if (rc)
+ 		return rc;
+ 
+-	if (cmd == 1) {
+-		pr_info("enable concurrency\n");
+-		sema_init(&optee->sem, 2);
+-	} else if (cmd == 0) {
+-		pr_info("disable concurrency\n");
+-		sema_init(&optee->sem, 1);
+-	} else {
+-		pr_err("invalid proc ops: %d\n", cmd);
++	if (cmd > 1)
+ 		return -EINVAL;
+-	}
++	if (!smp_load_acquire(&mitee_ready))
++		return -EAGAIN;
+ 
++	/* Reserve one permit rather than reinitializing a live wait list. */
++	mutex_lock(&tee_mutex);
++	if (!cmd && !mitee_serialized) {
++		if (down_trylock(&optee->sem)) {
++			mutex_unlock(&tee_mutex);
++			return -EBUSY;
++		}
++		mitee_serialized = true;
++	} else if (cmd && mitee_serialized) {
++		mitee_serialized = false;
++		up(&optee->sem);
++	}
++	mutex_unlock(&tee_mutex);
+ 	return count;
+ }
+ 
+@@ -894,6 +920,7 @@
+ 	tee_device_unregister(optee->teedev);
+ 
+ 	tee_shm_pool_free(optee->pool);
++	memunmap(optee->memremaped_shm);
+ 	optee_wait_queue_exit(&optee->wait_queue);
+ 	optee_supp_uninit(&optee->supp);
+ 	mutex_destroy(&optee->call_queue.mutex);
+@@ -1032,11 +1059,13 @@
+ 	ATOMIC_INIT_NOTIFIER_HEAD(&optee->notifier);
+ 	optee->mitee_memlog_pdev = platform_device_alloc("mitee_memlog", 0);
+ 	if (IS_ERR_OR_NULL(optee->mitee_memlog_pdev)) {
+-		rc = PTR_ERR(teedev);
++		rc = -ENOMEM;
+ 		goto err_unregister_devices;
+ 	}
+ 
+-	(void)platform_device_add(optee->mitee_memlog_pdev);
++	rc = platform_device_add(optee->mitee_memlog_pdev);
++	if (rc)
++		goto err_memlog_device_put;
+ 
+ 	rc = mitee_memlog_probe(optee->mitee_memlog_pdev);
+ 	if (rc) {
+@@ -1098,6 +1127,7 @@
+ 	optee_bm_enable();
+ 	mitee_bench_enable();
+ 
++	smp_store_release(&mitee_ready, true);
+ 	pr_info("initialized driver succ\n");
+ 	return 0;
+ 
+@@ -1115,11 +1145,17 @@
+ 	(void)mitee_memlog_remove(optee->mitee_memlog_pdev);
+ err_memlog_device_del:
+ 	platform_device_del(optee->mitee_memlog_pdev);
++err_memlog_device_put:
++	platform_device_put(optee->mitee_memlog_pdev);
+ err_unregister_devices:
++	mitee_dynamic_mem_deinit();
++	optee_svc = NULL;
+ #if MITEE_FEATURE_FW_NP_ENABLE
+ 	optee_unregister_devices();
+ err_supp_free:
+ #endif
++	mitee_rpc_callback_queue_deinit(&optee->cb_queue);
++	optee_wait_queue_exit(&optee->wait_queue);
+ 	optee_supp_uninit(&optee->supp);
+ 	mutex_destroy(&tee_mutex);
+ 	mutex_destroy(&optee->call_queue.mutex);
+@@ -1153,22 +1189,26 @@
+ 	struct optee *optee = get_optee_drv_state();
+ 	u32 cnt = 0;
+ 
+-	optee_remove_common(optee);
++	if (!optee)
++		return;
++	smp_store_release(&mitee_ready, false);
++	mitee_proc_remove();
+ 	for (cnt = 0; cnt < optee->workers_count; cnt++)
+ 		kthread_stop(optee->workers[cnt].p);
+-	mutex_destroy(&tee_mutex);
+-
++	optee_bm_disable();
++	mitee_bench_disable();
++	mitee_memlog_remove(optee->mitee_memlog_pdev);
++	platform_device_unregister(optee->mitee_memlog_pdev);
++	optee_remove_common(optee);
+ 	optee->comm_ops->deinit();
+ 	mitee_rpc_callback_queue_deinit(&optee->cb_queue);
+ 	mitee_dynamic_mem_deinit();
+-
+ 	mitee_msg_queue_deinit(&optee->msg_queue);
+ 	mitee_task_list_deinit(&optee->task_list);
+-
++	optee_svc = NULL;
+ 	kfree(optee->workers);
+ 	kfree(optee);
+-	optee_bm_disable();
+-	mitee_bench_disable();
++	mitee_tee_exit();
+ 
+ 	pr_info("succ\n");
+ }
+diff --git a/mitee/dynamic_mem.c b/mitee/dynamic_mem.c
+--- a/mitee/dynamic_mem.c
++++ b/mitee/dynamic_mem.c
+@@ -67,45 +67,33 @@
+ 	return 0;
+ }
+ 
+-void mitee_dynamic_mem_remove_node(uint64_t mem_handle)
++void mitee_dynamic_mem_restore_node(struct mem_desc *desc)
+ {
+ 	struct mitee_dynamic_mem_queue *queue = get_mitee_dynamic_mem_queue();
+-	struct mem_desc *desc = NULL;
+-	struct mem_desc *tmp = NULL;
+ 
+ 	mutex_lock(&queue->mem_mut);
+-	list_for_each_entry_safe(desc, tmp, &queue->mem_node, node) {
+-		if (desc->global_id == mem_handle) {
+-			list_del(&desc->node);
+-			break;
+-		}
+-	}
++	list_add_tail(&desc->node, &queue->mem_node);
+ 	mutex_unlock(&queue->mem_mut);
+-
+-	if (!desc)
+-		pr_err("mitee dynamic mem: unknown pagelist 0x%llx\n", mem_handle);
+-
+-	kfree(desc);
+-	return;
+ }
+ 
+-struct mem_desc *mitee_dynamic_mem_find_node(uint64_t mem_handle)
++/* Give a single caller ownership until FF-A returns the pages. */
++struct mem_desc *mitee_dynamic_mem_take_node(uint64_t mem_handle)
+ {
+ 	struct mitee_dynamic_mem_queue *queue = get_mitee_dynamic_mem_queue();
+-	struct mem_desc *desc = NULL;
+-	struct mem_desc *tmp = NULL;
++	struct mem_desc *desc;
+ 
+ 	mutex_lock(&queue->mem_mut);
+-	list_for_each_entry_safe(desc, tmp, &queue->mem_node, node) {
+-		if (desc->global_id == mem_handle)
+-			break;
++	list_for_each_entry(desc, &queue->mem_node, node) {
++		if (desc->global_id == mem_handle) {
++			list_del_init(&desc->node);
++			mutex_unlock(&queue->mem_mut);
++			return desc;
++		}
+ 	}
+ 	mutex_unlock(&queue->mem_mut);
+-
+-	return desc;
++	return NULL;
+ }
+ 
+-
+ void mitee_free_memory_sgt(uint32_t mem_size, struct sg_table *sgt)
+ {
+ 	struct scatterlist *sg = NULL;
+@@ -152,6 +140,7 @@
+ 
+ 			tmp_page_frag_entry = kvmalloc(sizeof(*tmp_page_frag_entry), GFP_KERNEL);
+ 			if (!tmp_page_frag_entry) {
++				__free_pages(pages, index);
+ 				rc = -ENOMEM;
+ 				goto out_free;
+ 			}
+@@ -180,6 +169,7 @@
+ 	rc = sg_alloc_table(sgt, page_frag.n_entries, GFP_KERNEL);
+ 	if (rc) {
+ 		pr_err("mitee dynamic mem: failed to alloc sg_table with %d", rc);
++		kfree(sgt);
+ 		goto out_free;
+ 	}
+ 
+@@ -189,7 +179,7 @@
+ 			     (1 << tmp_page_frag_entry->sgl_pages.order) * PAGE_SIZE, 0);
+ 		sg = sg_next(sg);
+ 		list_del(&tmp_page_frag_entry->node);
+-		kfree(tmp_page_frag_entry);
++		kvfree(tmp_page_frag_entry);
+ 	}
+ 
+ 	if (sg != NULL)
+@@ -202,7 +192,7 @@
+ 	list_for_each_entry_safe(tmp_page_frag_entry, tmp, &page_frag.page_node, node) {
+ 		list_del(&tmp_page_frag_entry->node);
+ 		__free_pages(tmp_page_frag_entry->sgl_pages.pages, tmp_page_frag_entry->sgl_pages.order);
+-		kfree(tmp_page_frag_entry);
++		kvfree(tmp_page_frag_entry);
+ 	}
+ 	return rc;
+ }
+diff --git a/mitee/dynamic_mem.h b/mitee/dynamic_mem.h
+--- a/mitee/dynamic_mem.h
++++ b/mitee/dynamic_mem.h
+@@ -33,8 +33,8 @@
+ };
+ 
+ int mitee_dynamic_mem_add_node(uint64_t mem_handle, struct sg_table *sgt, uint32_t size);
+-void mitee_dynamic_mem_remove_node(uint64_t mem_handle);
+-struct mem_desc *mitee_dynamic_mem_find_node(uint64_t mem_handle);
++void mitee_dynamic_mem_restore_node(struct mem_desc *desc);
++struct mem_desc *mitee_dynamic_mem_take_node(uint64_t mem_handle);
+ 
+ /* mem_size: [in] target memory size going to free
+  * sgt: target memory assigned in sg_table to free
+diff --git a/mitee/ffa_abi.c b/mitee/ffa_abi.c
+--- a/mitee/ffa_abi.c
++++ b/mitee/ffa_abi.c
+@@ -344,7 +344,7 @@
+ 	uint32_t mem_size = 0;
+ 	const struct ffa_mem_ops *mem_ops = mitee_ffa_ctx.ops->mem_ops;
+ 
+-	desc = mitee_dynamic_mem_find_node(mem_handle);
++	desc = mitee_dynamic_mem_take_node(mem_handle);
+ 	if (!desc) {
+ 		pr_err("mitee: free memory with handle(0x%llx) failed\n", mem_handle);
+ 		return -EINVAL;
+@@ -353,8 +353,12 @@
+ 	sgt = desc->sgt;
+ 	mem_size = desc->mem_size;
+ 	rc = mem_ops->memory_reclaim(mem_handle, 0);
++	if (rc) {
++		mitee_dynamic_mem_restore_node(desc);
++		return rc;
++	}
+ 	mitee_free_memory_sgt(mem_size, sgt);
+-	mitee_dynamic_mem_remove_node(mem_handle);
++	kfree(desc);
+ 	return 0;
+ }
+ 
+@@ -376,6 +380,8 @@
+ 		.nattrs = 1,
+ 	};
+ 
++	if (!size_aligned || size_aligned < mem_size)
++		return -EINVAL;
+ 	rc = mitee_alloc_memory_sgt(size_aligned, &sgt);
+ 	if (rc) {
+ 		pr_err("mitee: failed to allocate 0x%xB dynamic memory with %d\n", size_aligned, rc);
+@@ -398,7 +404,10 @@
+ 	*mem_handle = args.g_handle;
+ 	return 0;
+ err_out1:
+-	mem_ops->memory_reclaim(args.g_handle, 0);
++	if (mem_ops->memory_reclaim(args.g_handle, 0)) {
++		pr_err("mitee: dynamic memory still lent, retaining pages\n");
++		return rc;
++	}
+ err_out2:
+ 	mitee_free_memory_sgt(size_aligned, sgt);
+ 	return rc;
+@@ -463,6 +472,7 @@
+  */
+ static void mitee_ffa_remove(struct ffa_device *ffa_dev)
+ {
++	mitee_smc_notify_init(NULL);
+ 	mutex_destroy(&mitee_ffa_ctx.mutex);
+ 	rhashtable_free_and_destroy(&mitee_ffa_ctx.global_ids, rh_free_fn,
+ 				    NULL);
+@@ -474,7 +484,7 @@
+ 	int rc = 0;
+ 
+ 	if (IS_ERR_OR_NULL(ffa_dev)) {
+-		rc = PTR_ERR(ffa_dev);
++		rc = ffa_dev ? PTR_ERR(ffa_dev) : -ENODEV;
+ 		pr_err("failed to obtain FFA dev: %d", rc);
+ 		return rc;
+ 	}
+@@ -482,7 +492,7 @@
+ 	pr_info("%s: mitee_ffa_probe enter\n", __func__);
+ 	ffa_ops = ffa_dev->ops;
+ 	if (IS_ERR_OR_NULL(ffa_ops)) {
+-		rc = PTR_ERR(ffa_ops);
++		rc = ffa_ops ? PTR_ERR(ffa_ops) : -ENODEV;
+ 		pr_err("failed to obtain FFA ops: %d", rc);
+ 		return rc;
+ 	}
+@@ -502,6 +512,9 @@
+ 	return 0;
+ 
+ err_ffa_mutex_destory:
++	mitee_smc_notify_init(NULL);
++	mitee_ffa_ctx.ops = NULL;
++	mitee_ffa_ctx.dev = NULL;
+ 	mutex_destroy(&mitee_ffa_ctx.mutex);
+ 	return rc;
+ }
+@@ -544,12 +557,12 @@
+ 	};
+ 
+ 	if (IS_ERR_OR_NULL(mitee_ffa_ctx.ops)) {
+-		rc = PTR_ERR(mitee_ffa_ctx.ops);
++		rc = mitee_ffa_ctx.ops ? PTR_ERR(mitee_ffa_ctx.ops) : -ENODEV;
+ 		pr_err("failed to obtain mitee_ffa_ctx.ops: %d", rc);
+ 		return rc;
+ 	}
+ 	if (IS_ERR_OR_NULL(mitee_ffa_ctx.ops->msg_ops)) {
+-		rc = PTR_ERR(mitee_ffa_ctx.ops->msg_ops);
++		rc = mitee_ffa_ctx.ops->msg_ops ? PTR_ERR(mitee_ffa_ctx.ops->msg_ops) : -ENODEV;
+ 		pr_err("failed to obtain mitee_ffa_ctx.ops->msg_ops: %d", rc);
+ 		return rc;
+ 	}
+diff --git a/mitee/mitee_memlog.c b/mitee/mitee_memlog.c
+--- a/mitee/mitee_memlog.c
++++ b/mitee/mitee_memlog.c
+@@ -173,7 +173,8 @@
+ {
+ 	struct log_rb *log = s->log;
+ 	uint64_t get, put, alloc;
+-	int read_chars = 0, copy_chars = 0, tbuf_size, outbuf_size;
++	int read_chars = 0, copy_chars = 0;
++	size_t tbuf_size, outbuf_size;
+ 	char *psrc = NULL;
+ 
+ 	if (!g_read_b_buf) {
+@@ -213,7 +214,7 @@
+ 			return 0;
+ 		}
+ 
+-		outbuf_size = min((int)(put - get), (int)size);
++		outbuf_size = min_t(size_t, min_t(size_t, size, MAX_RW_COUNT), put - get);
+ 
+ 		tbuf_size = (outbuf_size / MITEE_LINE_BUFFER_SIZE + 1) *
+ 			    MITEE_LINE_BUFFER_SIZE;
+@@ -228,7 +229,7 @@
+ 			read_chars = log_read_line_internal(s, put, get, s->sz, s->b_sz);
+ 			/* Force the loads from log_read_line to complete. */
+ 			rmb();
+-			if (copy_chars + read_chars > outbuf_size)
++			if (read_chars > outbuf_size - copy_chars)
+ 				break;
+ 			memcpy(psrc + copy_chars, s->line_buffer, read_chars);
+ 			get += read_chars;
+@@ -277,7 +278,7 @@
+ 		if (is_buf_empty(s))
+ 			return 0;
+ 
+-		outbuf_size = min((int)(put - get), (int)size);
++		outbuf_size = min_t(size_t, min_t(size_t, size, MAX_RW_COUNT), put - get);
+ 
+ 		tbuf_size = (outbuf_size / MITEE_LINE_BUFFER_SIZE + 1) *
+ 			    MITEE_LINE_BUFFER_SIZE;
+@@ -292,7 +293,7 @@
+ 			read_chars = log_read_line_internal(s, put, get, 0, s->sz);
+ 			/* Force the loads from log_read_line to complete. */
+ 			rmb();
+-			if (copy_chars + read_chars > outbuf_size)
++			if (read_chars > outbuf_size - copy_chars)
+ 				break;
+ 			memcpy(psrc + copy_chars, s->line_buffer, read_chars);
+ 			get += read_chars;
+@@ -378,13 +379,8 @@
+ 		return -ENOMEM;
+ 
+ 	memcpy(psrc, (const void *)s->log->aeskey, KEY_LENGTH);
+-	if (copy_to_user(buf, psrc, KEY_LENGTH)) {
+-		kfree(psrc);
+-		pr_err("error miteelog %s\n", __func__);
+-		return -EFAULT;
+-	}
+-	kfree(psrc);
+-	ret = KEY_LENGTH;
++	ret = simple_read_from_buffer(buf, size, ppos, psrc, KEY_LENGTH);
++	kfree_sensitive(psrc);
+ 	return ret;
+ }
+ 
+@@ -580,6 +576,10 @@
+ 	begin = roundup(args.out.paddr, PAGE_SIZE);
+ 	end = rounddown(args.out.paddr + args.out.size, PAGE_SIZE);
+ 	pa = begin;
++	if (end <= begin || end - begin < offsetof(struct log_rb, data)) {
++		result = -EINVAL;
++		goto error_alloc_log;
++	}
+ 	size = end - begin;
+ 
+ 	va = memremap(pa, size, MEMREMAP_WB);
+@@ -600,7 +600,8 @@
+ 		s->b_sz = s->log->b_sz;
+ 		pr_warn("miteelog: using legacy sz from shared memory\n");
+ 	}
+-	if ((s->b_sz + s->sz) > size) {
++	if (!s->b_sz || !s->sz || s->sz > INT_MAX || s->b_sz > INT_MAX ||
++	    s->b_sz + s->sz > size - offsetof(struct log_rb, data)) {
+ 		pr_err("miteelog: invalid parameter\n");
+ 		result = -EFAULT;
+ 		goto error_memunmap;
+@@ -608,16 +609,16 @@
+ 	pr_info("miteelog bootup log size =0x%llx, runtime log size=0x%llx, total=0x%llx\n",
+ 		s->b_sz, s->sz, (uint64_t)size);
+ 
++	init_waitqueue_head(&s->mitee_log_wq);
++	atomic_set(&s->mitee_log_event_count, 0);
++	atomic_set(&s->readable, 1);
+ 	s->call_notifier.notifier_call = mitee_memlog_call_notify;
+ 	result = mitee_call_notifier_register(&s->call_notifier);
+ 	if (result < 0) {
+ 		dev_err(&pdev->dev, "failed to register mitee call notifier\n");
+-		goto error_call_notifier;
++		goto error_memunmap;
+ 	}
+ 
+-	init_waitqueue_head(&s->mitee_log_wq);
+-	atomic_set(&s->mitee_log_event_count, 0);
+-	atomic_set(&s->readable, 1);
+ 	platform_set_drvdata(pdev, s);
+ 
+ 	/* create /proc/mitee_log */
+@@ -652,13 +653,10 @@
+ 	return 0;
+ 
+ error_call_notifier:
+-	/*
+-	 * TODO notify tee we failed register notifier
+-	 * trusty_std_call32(s->trusty_dev, SMC_SC_SHARED_LOG_RM,
+-	 * (u32)pa, (u32)((u64)pa >> 32), 0);
+-	 * error_std_call:
+-	 * __free_pages(s->log_pages, get_order(TRUSTY_LOG_SIZE));
+-	 */
++	proc_remove(s->proc_key);
++	proc_remove(s->proc);
++	mitee_call_notifier_unregister(&s->call_notifier);
++	platform_set_drvdata(pdev, NULL);
+ error_memunmap:
+ 	memunmap(s->log);
+ 	s->log = NULL;
+@@ -693,6 +691,8 @@
+ 	 * }
+ 	 * __free_pages(s->log_pages, get_order(TRUSTY_LOG_SIZE));
+ 	 */
++	platform_set_drvdata(pdev, NULL);
++	memunmap(s->log);
+ 	kfree(s);
+ 
+ 	return 0;
+diff --git a/mitee/mitee_smc_notify.c b/mitee/mitee_smc_notify.c
+--- a/mitee/mitee_smc_notify.c
++++ b/mitee/mitee_smc_notify.c
+@@ -27,7 +27,7 @@
+ // smc_notify_init
+ void mitee_smc_notify_init(struct ffa_device *dev)
+ {
+-	ctx.ffa_dev = dev;
++	WRITE_ONCE(ctx.ffa_dev, dev);
+ }
+ 
+ static int mitee_smc_notify_send(uint8_t module_id, uint8_t type, unsigned int token,
+@@ -35,7 +35,8 @@
+ {
+ 	int ret;
+ 	/* ffa ops */
+-	const struct ffa_msg_ops *msg_ops = ctx.ffa_dev->ops->msg_ops;
++	struct ffa_device *dev = READ_ONCE(ctx.ffa_dev);
++	const struct ffa_msg_ops *msg_ops;
+ 	struct ffa_send_direct_data data = {
+ 		OPTEE_FFA_SMC_NOTIFY,
+ 		(uint64_t)token | ((uint64_t)module_id << 32) |
+@@ -44,7 +45,10 @@
+ 		data1,
+ 		data2,
+ 	};
+-	ret = msg_ops->sync_send_receive(ctx.ffa_dev, &data);
++	if (!dev || !dev->ops || !dev->ops->msg_ops)
++		return -ENODEV;
++	msg_ops = dev->ops->msg_ops;
++	ret = msg_ops->sync_send_receive(dev, &data);
+ 	if (type == MITEE_NOTIFICATION_TYPE_CONNECT && !ret) {
+ 		// return connect token
+ 		return (int)data.data0;
+@@ -102,7 +106,8 @@
+ 	ret = mitee_smc_notify_send(module_id, MITEE_NOTIFICATION_TYPE_DATA,
+ 				token, data_size, data_buf[0], data_buf[1], data_buf[2]);
+ 	/* data fragment */
+-	while (left_size > 0) {
++	while (!ret && left_size > 0) {
++		memset(data_buf, 0, sizeof(data_buf));
+ 		if (left_size > 24u)
+ 			curr_size = 24u;
+ 		else
+@@ -113,6 +118,6 @@
+ 		ret = mitee_smc_notify_send(module_id, MITEE_NOTIFICATION_TYPE_DATAFRAG,
+ 				token, curr_size, data_buf[0], data_buf[1], data_buf[2]);
+ 	}
+-	return 0;
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mitee_smc_notify_data);
+diff --git a/mitee/mitee_task.c b/mitee/mitee_task.c
+--- a/mitee/mitee_task.c
++++ b/mitee/mitee_task.c
+@@ -211,6 +211,10 @@
+ 	msg->msg_type = msg_type;
+ 	msg->msg_id = msg_id;
+ 
++	if (arg && arg->num_params > MITEE_MSG_MAX_NUM_PARAMS) {
++		arg->num_params = 0;
++		arg->ret = TEEC_ERROR_COMMUNICATION;
++	}
+ 	if (arg != NULL) {
+ 		sz = OPTEE_MSG_GET_ARG_SIZE(arg->num_params);
+ 		memcpy(payload, arg, sz);
+@@ -310,6 +314,7 @@
+ 				     REE_REQUEST_MAX_ID, GFP_KERNEL);
+ 		if (task->id <= 0) {
+ 			mutex_unlock(&task_list->lock);
++			kfree(task);
+ 			return ERR_PTR(-EINVAL);
+ 		}
+ 
+@@ -476,7 +481,7 @@
+ 	}
+ }
+ 
+-static atomic_t supp_not_ready = ATOMIC_INIT(0);
++
+ static int32_t mitee_yielding_call(struct optee *optee, uint32_t worker_id)
+ {
+ 	struct mitee_task_list *task_list = &optee->task_list;
+@@ -593,28 +598,30 @@
+ 			/* release cpu for a little while */
+ 			cond_resched();
+ 
+-			/*
+-			 * wait for tee-supp bootup
++			/* Pin each RPC independently. The disconnect hook cancels
++			 * pending requests before dropping the open reference.
+ 			 */
+-			if (!atomic_cmpxchg(&supp_not_ready, 0, 1)) {
+-				while (!(optee->supp.ctx)) {
+-					if (msleep_interruptible(100)) {
+-						rc =  -ERESTARTSYS;
+-						goto deactive_worker;
+-					}
++			for (;;) {
++				mutex_lock(&optee->supp.mutex);
++				ctx = optee->supp.ctx;
++				if (ctx && tee_device_get(ctx->teedev)) {
++					teedev_ctx_get(ctx);
++					mutex_unlock(&optee->supp.mutex);
++					break;
+ 				}
++				mutex_unlock(&optee->supp.mutex);
++				if (kthread_should_stop())
++					goto deactive_worker;
++				msleep(100);
+ 			}
+-
+-			set_bit(RPC_IN_PROGRESS_BIT, &optee->rpc_flags);
+-			ctx = (struct tee_context *)optee->supp.ctx;
+-
+-			handle_rpc_func_cmd(ctx, arg_addr);
+-			clear_bit(RPC_IN_PROGRESS_BIT, &optee->rpc_flags);
+-			if (test_and_clear_bit(PENDING_RELEASE_BIT, &optee->rpc_flags)) {
+-				// 需要延迟释放，现在执行
+-				pr_info("delay release entry\n");
+-				teedev_ctx_put(ctx);
++			if (arg_addr->num_params > MITEE_MSG_MAX_NUM_PARAMS) {
++				arg_addr->num_params = 0;
++				arg_addr->ret = TEEC_ERROR_COMMUNICATION;
++			} else {
++				handle_rpc_func_cmd(ctx, arg_addr);
+ 			}
++			teedev_ctx_put(ctx);
++			tee_device_put(optee->supp_teedev);
+ 
+ 			/* message id of RPC_REQUEST and RPC_RESUME should be match */
+ 			mitee_msg_pack(msg_id, MITEE_RPC_RESUME, arg_addr,
+@@ -636,6 +643,11 @@
+ 				goto deactive_worker;
+ 			}
+ 
++			if (arg_addr->num_params > task->legacy_msg->num_params ||
++			    arg_addr->num_params > MITEE_MSG_MAX_NUM_PARAMS) {
++				arg_addr->ret = TEEC_ERROR_COMMUNICATION;
++				arg_addr->num_params = 0;
++			}
+ 			sz = OPTEE_MSG_GET_ARG_SIZE(arg_addr->num_params);
+ 			memcpy(task->legacy_msg, arg_addr, sz);
+ 			task->status = MITEE_TASK_DONE;
+diff --git a/mitee/rpc.c b/mitee/rpc.c
+--- a/mitee/rpc.c
++++ b/mitee/rpc.c
+@@ -59,6 +59,14 @@
+ 
+ void mitee_rpc_callback_queue_deinit(struct mitee_rpc_callback_queue *queue)
+ {
++	struct callback_item *item, *next;
++
++	mutex_lock(&queue->mut);
++	list_for_each_entry_safe(item, next, &queue->item, link) {
++		list_del(&item->link);
++		kfree(item);
++	}
++	mutex_unlock(&queue->mut);
+ 	mutex_destroy(&queue->mut);
+ }
+ 
+@@ -124,6 +132,11 @@
+ 			goto bad;
+ 	}
+ 
++	if (!params[2].u.memref.shm || !params[2].u.memref.shm->kaddr ||
++	    params[2].u.memref.shm_offs > params[2].u.memref.shm->size ||
++	    params[2].u.memref.size > params[2].u.memref.shm->size - params[2].u.memref.shm_offs ||
++	    params[2].u.memref.size > U16_MAX)
++		goto bad;
+ 	adapter = i2c_get_adapter(params[0].u.value.b);
+ 	if (!adapter)
+ 		goto bad;
+@@ -138,7 +151,7 @@
+ 	}
+ 
+ 	msg.addr = params[0].u.value.c;
+-	msg.buf = params[2].u.memref.shm->kaddr;
++	msg.buf = params[2].u.memref.shm->kaddr + params[2].u.memref.shm_offs;
+ 	msg.len = params[2].u.memref.size;
+ 
+ 	switch (params[0].u.value.a) {
+@@ -433,7 +446,7 @@
+ static int optee_msg_arg_to_callback_para(struct optee_msg_arg *arg, struct optee_msg_param_value **value,
+ 					  void **va, uint32_t *size)
+ {
+-	if (value == NULL || arg == NULL || va == NULL || size == NULL) {
++	if (!value || !arg || arg->num_params < 3 || !va || !size) {
+ 		pr_err("para is error\n");
+ 		return -EINVAL;
+ 	}
+@@ -461,6 +474,11 @@
+ 		}
+ 
+ 		*va = (char *)tee_shm_get_va(shm, arg->params[2].u.tmem.buf_ptr - pa);
++		if (IS_ERR_OR_NULL(*va) || arg->params[2].u.tmem.buf_ptr < pa ||
++		    arg->params[2].u.tmem.buf_ptr - pa > shm->size ||
++		    arg->params[2].u.tmem.size > shm->size - (arg->params[2].u.tmem.buf_ptr - pa) ||
++		    arg->params[2].u.tmem.size > U32_MAX)
++			return -EINVAL;
+ 		*size = (uint32_t)arg->params[2].u.tmem.size;
+ 	}
+ 
+@@ -477,8 +495,14 @@
+ {
+ 	struct mitee_rpc_callback_queue *queue = &optee->cb_queue;
+ 	struct callback_item *item = NULL;
+-	uint32_t module_id = (uint32_t)arg->params[0].u.value.b;
+-	uint32_t cmd = (uint32_t)arg->params[0].u.value.a;
++	uint32_t module_id, cmd;
++
++	if (!arg->num_params) {
++		arg->ret = TEEC_ERROR_BAD_PARAMETERS;
++		return;
++	}
++	module_id = (uint32_t)arg->params[0].u.value.b;
++	cmd = (uint32_t)arg->params[0].u.value.a;
+ 
+ 	mutex_lock(&queue->mut);
+ 	list_for_each_entry(item, &queue->item, link) {
+diff --git a/mitee/supp.c b/mitee/supp.c
+--- a/mitee/supp.c
++++ b/mitee/supp.c
+@@ -114,6 +114,12 @@
+ 
+ 	/* Insert the request in the request list */
+ 	mutex_lock(&supp->mutex);
++	/* Disconnect may have drained the request list while we allocated. */
++	if (ctx->teedev == optee->supp_teedev && supp->ctx != ctx) {
++		mutex_unlock(&supp->mutex);
++		kfree(req);
++		return TEEC_ERROR_COMMUNICATION;
++	}
+ 	list_add_tail(&req->link, &supp->reqs);
+ 	req->in_queue = true;
+ 	mutex_unlock(&supp->mutex);
+diff --git a/mitee/tee/tee_core.c b/mitee/tee/tee_core.c
+--- a/mitee/tee/tee_core.c
++++ b/mitee/tee/tee_core.c
+@@ -99,6 +99,8 @@
+ {
+ 	struct tee_device *teedev = ctx->teedev;
+ 
++	if (teedev->desc->ops->disconnect)
++		teedev->desc->ops->disconnect(ctx);
+ 	teedev_ctx_put(ctx);
+ 	tee_device_put(teedev);
+ }
+diff --git a/mitee/tee/tee_drv.h b/mitee/tee/tee_drv.h
+--- a/mitee/tee/tee_drv.h
++++ b/mitee/tee/tee_drv.h
+@@ -95,6 +95,8 @@
+  * @shm_unregister:	unregister shared memory buffer in TEE
+  */
+ struct tee_driver_ops {
++	/* Detach supplicant before the last RPC puts its reference. */
++	void (*disconnect)(struct tee_context *ctx);
+ 	void (*get_version)(struct tee_device *teedev,
+ 			    struct tee_ioctl_version_data *vers);
+ 	int (*open)(struct tee_context *ctx);
+diff --git a/mtk_fpsgo/composer/src/fpsgo_adpf.c b/mtk_fpsgo/composer/src/fpsgo_adpf.c
+--- a/mtk_fpsgo/composer/src/fpsgo_adpf.c
++++ b/mtk_fpsgo/composer/src/fpsgo_adpf.c
+@@ -73,6 +73,13 @@
+ 	if (!adpf_wq)
+ 		return -EINVAL;
+ 
++	if (session->work_duration_size < 0 ||
++	    session->work_duration_size > ADPF_MAX_THREAD)
++		return -EINVAL;
++	for (i = 0; i < session->work_duration_size; i++)
++		if (!session->workDuration[i])
++			return -EINVAL;
++
+ 	iter = kzalloc(sizeof(struct fpsgo_adpf_session), GFP_KERNEL);
+ 	if (!iter)
+ 		return -ENOMEM;
+diff --git a/mtk_fpsgo/fbt/src/fbt_cpu.c b/mtk_fpsgo/fbt/src/fbt_cpu.c
+--- a/mtk_fpsgo/fbt/src/fbt_cpu.c
++++ b/mtk_fpsgo/fbt/src/fbt_cpu.c
+@@ -9758,13 +9758,13 @@
+ 	fpsgo_sysfs_remove_file(fbt_kobj, &kobj_attr_powerRL_total_unit);
+ 	fpsgo_sysfs_remove_file(fbt_kobj, &kobj_attr_powerRL_voltage);
+ 
+-	fpsgo_sysfs_remove_dir(&fbt_kobj);
+ 	fbt_delete_cpu_loading_info();
+ 
+ #if FPSGO_MW
+ 	fpsgo_sysfs_remove_file(fbt_kobj, &kobj_attr_fbt_attr_by_pid);
+ 	fpsgo_sysfs_remove_file(fbt_kobj, &kobj_attr_fbt_attr_by_tid);
+ #endif  // FPSGO_MW
++	fpsgo_sysfs_remove_dir(&fbt_kobj);
+ 
+ 	kfree(base_opp);
+ 	kfree(clus_obv);
+diff --git a/mtk_fpsgo/fpsgo_main.c b/mtk_fpsgo/fpsgo_main.c
+--- a/mtk_fpsgo/fpsgo_main.c
++++ b/mtk_fpsgo/fpsgo_main.c
+@@ -155,8 +155,8 @@
+ module_param(buffer_timeout_us, int, 0644);
+ MODULE_PARM_DESC(buffer_timeout_us, "buffer_timeout_us");
+ 
+-static struct mutex notify_lock;
+-static struct mutex list_lock;
++static DEFINE_MUTEX(notify_lock);
++static DEFINE_MUTEX(list_lock);
+ struct list_head connected_buffer_list;
+ struct workqueue_struct *qbuffer_notifyworkqueue;
+ 
+@@ -333,36 +333,29 @@
+ 
+ 	mutex_lock(&list_lock);
+ 	list_for_each_entry(node, &connected_buffer_list, list) {
+-		if (node->identifier == identifier) {
+-			mutex_unlock(&list_lock);
+-			return 1;
+-		}
++		if (node->identifier == identifier)
++			goto found;
++		caculate_buffer++;
+ 	}
+-	mutex_unlock(&list_lock);
+-
+-	mutex_lock(&list_lock);
+ 	list_for_each_entry(node, &connected_buffer_list, list) {
+-		if (node->is_rendering == 0) {
++		if (!node->is_rendering) {
+ 			perfmgr_init_buffer(node, pid, identifier);
+-			mutex_unlock(&list_lock);
+-			return 1;
++			goto found;
+ 		}
+ 	}
+-	mutex_unlock(&list_lock);
+-
+-	mutex_lock(&list_lock);
+-	list_for_each_entry(node, &connected_buffer_list, list)
+-		caculate_buffer++;
+-	mutex_unlock(&list_lock);
+-
+-	if (caculate_buffer >= MAX_CONNECTED_BUFFER)
++	if (caculate_buffer >= MAX_CONNECTED_BUFFER) {
++		mutex_unlock(&list_lock);
+ 		return 0;
+-
++	}
+ 	node = kzalloc(sizeof(*node), GFP_KERNEL);
+-	if (!node)
++	if (!node) {
++		mutex_unlock(&list_lock);
+ 		return -ENOMEM;
++	}
+ 	perfmgr_init_buffer(node, pid, identifier);
+ 	list_add_tail(&node->list, &connected_buffer_list);
++found:
++	mutex_unlock(&list_lock);
+ 	return 1;
+ }
+ 
+@@ -370,7 +363,7 @@
+ {
+ 	struct connected_buffer *priv = NULL;
+ 
+-	if (perfmgr_notify_connect_cb(pid, identifier)) {
++	if (perfmgr_notify_connect_cb(pid, identifier) > 0) {
+ 		mutex_lock(&list_lock);
+ 		list_for_each_entry(priv, &connected_buffer_list, list) {
+ 			if (priv->identifier == identifier) {
+@@ -405,7 +398,7 @@
+ 		perfmgr_alloc_atomic(sizeof(struct PERFMGR_NOTIFIER_PUSH_TAG));
+ 	if (!vpPush)
+ 		return;
+-	if (!qbuffer_notifyworkqueue) {
++	if (!smp_load_acquire(&qbuffer_notifyworkqueue)) {
+ 		perfmgr_free(vpPush, sizeof(struct PERFMGR_NOTIFIER_PUSH_TAG));
+ 		return;
+ 	}
+@@ -703,7 +696,7 @@
+ {
+ 	mutex_lock(&notifier_wq_lock);
+ 	list_add_tail(&vpPush->queue_list, &head);
+-	condition_notifier_wq = 1;
++	WRITE_ONCE(condition_notifier_wq, 1);
+ 	mutex_unlock(&notifier_wq_lock);
+ 
+ 	wake_up_interruptible(&notifier_wq_queue);
+@@ -713,7 +706,10 @@
+ {
+ 	struct FPSGO_NOTIFIER_PUSH_TAG *vpPush;
+ 
+-	wait_event_interruptible(notifier_wq_queue, condition_notifier_wq);
++	wait_event_interruptible(notifier_wq_queue,
++		READ_ONCE(condition_notifier_wq) || kthread_should_stop());
++	if (kthread_should_stop())
++		return;
+ 	mutex_lock(&notifier_wq_lock);
+ 
+ 	if (!list_empty(&head)) {
+@@ -721,10 +717,10 @@
+ 			struct FPSGO_NOTIFIER_PUSH_TAG, queue_list);
+ 		list_del(&vpPush->queue_list);
+ 		if (list_empty(&head))
+-			condition_notifier_wq = 0;
++			WRITE_ONCE(condition_notifier_wq, 0);
+ 		mutex_unlock(&notifier_wq_lock);
+ 	} else {
+-		condition_notifier_wq = 0;
++		WRITE_ONCE(condition_notifier_wq, 0);
+ 		mutex_unlock(&notifier_wq_lock);
+ 		return;
+ 	}
+@@ -1750,13 +1746,12 @@
+ 	cap_ready = 0;
+ #endif
+ 
+-	fpsgo_cpu_policy_init();
++	kfpsgo_tsk = kthread_create(kfpsgo, NULL, "kfps");
++	if (IS_ERR(kfpsgo_tsk))
++		return PTR_ERR(kfpsgo_tsk);
+ 
++	fpsgo_cpu_policy_init();
+ 	fpsgo_sysfs_init();
+-
+-	kfpsgo_tsk = kthread_create(kfpsgo, NULL, "kfps");
+-	if (kfpsgo_tsk == NULL)
+-		return -EFAULT;
+ 	wake_up_process(kfpsgo_tsk);
+ 
+ #if FPSGO_DYNAMIC_WL
+@@ -1765,7 +1760,6 @@
+ 	register_fpsgo_cpufreq_transition_hook();
+ #endif  // FPSGO_DYNAMIC_WL
+ 
+-	mutex_init(&notify_lock);
+ 
+ 	fpsgo_force_onoff = FPSGO_FREE;
+ 
+@@ -1811,16 +1805,19 @@
+ 	drm_register_fps_chg_callback(dfrc_fps_limit_cb);
+ #endif
+ 
+-	qbuffer_notifyworkqueue =
+-		alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM | WQ_HIGHPRI, "perfmgr_wq");
+-	if (!qbuffer_notifyworkqueue)
+-		return -EFAULT;
+-	mutex_init(&notify_lock);
+-	mutex_init(&list_lock);
++	/* Keep PerfMgr private until its timers and requests are ready. */
+ 	INIT_LIST_HEAD(&connected_buffer_list);
+-	perfmgr_policy_init();
+ 	perfmgr_remap_init();
+-	perfmgr_freq_limit_init();
++	if (!perfmgr_policy_init()) {
++		if (perfmgr_freq_limit_init())
++			pr_warn("PerfMgr: cpus_limit unavailable\n");
++		smp_store_release(&qbuffer_notifyworkqueue,
++			alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM | WQ_HIGHPRI, "perfmgr_wq"));
++		if (!qbuffer_notifyworkqueue)
++			pr_warn("PerfMgr: no notification queue\n");
++	} else {
++		pr_warn("PerfMgr policy unavailable\n");
++	}
+ 
+ 	return 0;
+ }
+@@ -1830,7 +1827,7 @@
+ #else
+ module_init(fpsgo_init);
+ #endif
+-module_exit(fpsgo_exit);
++/* Published vendor callbacks and frequency notifiers require residency. */
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("MediaTek FPSGO");
+diff --git a/mtk_fpsgo/perfmgr_freq_limit.c b/mtk_fpsgo/perfmgr_freq_limit.c
+--- a/mtk_fpsgo/perfmgr_freq_limit.c
++++ b/mtk_fpsgo/perfmgr_freq_limit.c
+@@ -28,63 +28,70 @@
+ 
+ 		if (!policy) {
+ 			pr_err("%s: cpufreq policy not found for cpu%d\n", __func__, cpu);
+-			return -ESRCH;
++			ret = -ESRCH;
++			goto unwind;
+ 		}
+ 		ret = freq_qos_add_request(&policy->constraints,
+ 					   &per_cpu(qos_max_limit_req, cpu),
+ 					   FREQ_QOS_MAX,
+ 					   policy->cpuinfo.max_freq);
++		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__, ret);
+-			return ret;
++			goto unwind;
+ 		}
+ 	}
+ 	return 0;
++unwind:
++	for_each_possible_cpu(cpu) {
++		struct freq_qos_request *req = &per_cpu(qos_max_limit_req, cpu);
++
++		if (freq_qos_request_active(req))
++			freq_qos_remove_request(req);
++	}
++	return ret;
+ }
+ 
+ static int perfmgr_max_freq_set(const char *buf,
+ 				const struct kernel_param *param)
+ {
+-	int ret;
+-	char *str, *sptr, *token;
++	struct freq_qos_request *mid = &per_cpu(qos_max_limit_req, 4);
++	struct freq_qos_request *big = &per_cpu(qos_max_limit_req, 7);
++	unsigned int mid_val, big_val;
++	char *str, *pos, *token;
++	int ret = -EINVAL, old;
+ 
++	if (!freq_qos_request_active(mid) || !freq_qos_request_active(big))
++		return -ENODEV;
+ 	str = kstrdup(buf, GFP_KERNEL);
+ 	if (!str)
+ 		return -ENOMEM;
+-	sptr = str;
+-
+-	token = strsep(&sptr, " ");
+-	if (!token)
+-		return -EINVAL;
+-	ret = kstrtouint(token, 10, &mid_max_freq);
++	pos = strim(str);
++	token = strsep(&pos, " \t");
++	if (!pos || kstrtouint(token, 10, &mid_val) ||
++	    kstrtouint(skip_spaces(pos), 10, &big_val) ||
++	    mid_val > INT_MAX || big_val > INT_MAX)
++		goto out;
++	old = mid->pnode.prio;
++	ret = freq_qos_update_request(mid, mid_val);
+ 	if (ret < 0)
+-		return -EINVAL;
+-
+-	token = strsep(&sptr, " ");
+-	if (!token)
+-		return -EINVAL;
+-	ret = kstrtouint(token, 10, &big_max_freq);
+-	if (ret < 0)
+-		return -EINVAL;
+-
+-	ret = freq_qos_update_request(&per_cpu(qos_max_limit_req, 4), mid_max_freq);
++		goto out;
++	ret = freq_qos_update_request(big, big_val);
+ 	if (ret < 0) {
+-		pr_err("Failed to update 4 freq constraint in boost_adjust: %d\n", mid_max_freq);
+-		return ret;
++		freq_qos_update_request(mid, old);
++		goto out;
+ 	}
+-
+-	ret = freq_qos_update_request(&per_cpu(qos_max_limit_req, 7), big_max_freq);
+-	if (ret < 0) {
+-		pr_err("Failed to update 7 freq constraint in boost_adjust: %d\n", big_max_freq);
+-		return ret;
+-	}
+-
+-	return 0;
++	mid_max_freq = mid_val;
++	big_max_freq = big_val;
++	ret = 0;
++out:
++	kfree(str);
++	return ret;
+ }
+ 
+ static int perfmgr_max_freq_get(char *buf, const struct kernel_param *param)
+ {
+-	return scnprintf(buf, 16, "%d %d", mid_max_freq, big_max_freq);
++	return scnprintf(buf, PAGE_SIZE, "%u %u", mid_max_freq, big_max_freq);
+ }
+ 
+ module_param_call(cpus_limit, perfmgr_max_freq_set, perfmgr_max_freq_get,
+diff --git a/mtk_fpsgo/perfmgr_policy.c b/mtk_fpsgo/perfmgr_policy.c
+--- a/mtk_fpsgo/perfmgr_policy.c
++++ b/mtk_fpsgo/perfmgr_policy.c
+@@ -51,7 +51,8 @@
+ static DEFINE_PER_CPU(struct freq_qos_request, qos_max_req);
+ static DEFINE_PER_CPU(struct freq_qos_request, qos_min_req);
+ 
+-static int last_freq_level = 0;
++static int last_freq_level;
++static int rescue_freq_level;
+ static int jank_happened = 0;
+ 
+ static inline void get_online_cpus(void) { cpus_read_lock(); }
+@@ -534,14 +535,23 @@
+ 		time = timeout;
+ 	}
+ 	pr_debug("%s smooth %d timeout %d\n", __func__, cur->smooth, time);
+-	cur_work.perfmgr_state = PERFMGR_FREQUENCY_LIMIT_STATE;
+-	perfmgr_set_hrtimer(cur, time);
++	WRITE_ONCE(cur_work.perfmgr_state, PERFMGR_FREQUENCY_LIMIT_STATE);
+ 	if (cur->smooth)
+ 		do_freq(cpufreq_table4[set_freq_level], f_minfreq,
+ 			cpufreq_table7[set_freq_level], f_minfreq);
+ 	else
+ 		do_freq(cpufreq_table4[0], f_minfreq,
+ 			cpufreq_table7[0], f_minfreq);
++	perfmgr_set_hrtimer(cur, max(time, 1));
++}
++
++/* Parameters are writable while both the policy and the timer run. */
++static int bounded_freq_level(s64 level)
++{
++	int high = clamp(READ_ONCE(max_freq_limit_level), 0, max_freq_limit_level_limit);
++	int low = clamp(READ_ONCE(min_freq_limit_level_limit), 0, high);
++
++	return clamp_t(s64, level, low, high);
+ }
+ 
+ static void perfmgr_set_freq(struct connected_buffer *cur, int r_p_level, int level)
+@@ -550,18 +560,14 @@
+ 
+ 	if (cur == NULL)
+ 		return;
+-	set_freq_level = last_freq_level - r_p_level - level;
+-	if (max_freq_limit_level > max_freq_limit_level_limit)
+-		max_freq_limit_level = max_freq_limit_level_limit;
+-	if (set_freq_level < min_freq_limit_level_limit)
+-		set_freq_level = min_freq_limit_level_limit;
+-	if (set_freq_level > max_freq_limit_level)
+-		set_freq_level = max_freq_limit_level;
++	set_freq_level = bounded_freq_level((s64)last_freq_level - r_p_level - level);
++	/* A timeout must not shift the baseline of the next frame. */
++	last_freq_level = set_freq_level;
++	WRITE_ONCE(rescue_freq_level, set_freq_level);
+ 	if (better_perf)
+ 		perfmgr_set_ceiling_and_floor(cur, set_freq_level);
+ 	else
+ 		do_frame_limit_freq(set_freq_level);
+-	last_freq_level = set_freq_level;
+ 	perfmgr_dbg(debug_mask, PERFMGR_POLICY,
+ 		    "last_freq_level %d level =%d end\n", last_freq_level, level);
+ 	if (load_reset && level >= 0) {
+@@ -573,13 +579,15 @@
+ 
+ static int update_circle(int circle)
+ {
+-	if (last_freq_level < max_freq_limit_level / 3)
++	int limit = clamp(READ_ONCE(max_freq_limit_level), 0, max_freq_limit_level_limit);
++
++	if (last_freq_level < limit / 3)
+ 		circle = circle - circle / 3;
+-	else if (last_freq_level < max_freq_limit_level / 2 &&
+-		 last_freq_level >= max_freq_limit_level / 3)
++	else if (last_freq_level < limit / 2 &&
++		 last_freq_level >= limit / 3)
+ 		circle = circle - circle / 4;
+-	else if (last_freq_level >= max_freq_limit_level / 2 &&
+-		 last_freq_level > max_freq_limit_level * 2 / 3)
++	else if (last_freq_level >= limit / 2 &&
++		 last_freq_level > limit * 2 / 3)
+ 		;
+ 	else
+ 		circle = circle + circle / 4;
+@@ -604,13 +612,15 @@
+ 	if (cur == NULL)
+ 		return;
+ 
+-	cancel_delayed_work(&cur_work.release_work);
++	/* Ordered policy work is the sole frame producer. Drain the
++	 * previous frame before publishing any limit, even across a
++	 * change to better_perf. The timer never takes list_lock.
++	 */
++	hrtimer_cancel(&cur_work.hr_timer);
++	cancel_work_sync(&cur_work.queue_work);
++	cancel_delayed_work_sync(&cur_work.release_work);
+ 	current_time = ktime_get();
+ 	frame_usecs64 = ktime_to_us(ktime_sub(current_time, cur->last_time));
+-	if (better_perf) {
+-		if (hrtimer_active(&cur_work.hr_timer))
+-			hrtimer_cancel(&cur_work.hr_timer);
+-	}
+ 	maxfreq_release_timeout(50000);
+ 	if (cur->last_time == 0) {
+ 		cur->last_time = current_time;
+@@ -753,58 +763,44 @@
+ 
+ static void do_current_work(struct work_struct *work)
+ {
+-	perfmgr_dbg(debug_mask, PERFMGR_POLICY,
+-		    "%s perfmgr_state 0x%02x cur_work.fps %d last_freq_level %d\n",
+-		    __func__, cur_work.perfmgr_state, cur_work.fps, last_freq_level);
+-	if (cur_work.perfmgr_state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR) {
+-		if (last_freq_level >= 0 && last_freq_level < ARRAY_SIZE(cpufreq_table4))
+-			do_freq(cpufreq_table4[last_freq_level], f_left_minfreq,
+-				cpufreq_table7[last_freq_level], f_left_minfreq);
+-	} else if (cur_work.perfmgr_state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR_HIGH) {
+-		if (last_freq_level >= 0 && last_freq_level < ARRAY_SIZE(cpufreq_table4))
+-			do_freq(cpufreq_table4[last_freq_level], f_left_minfreq,
+-				cpufreq_table7[last_freq_level], f_left_minfreq);
+-	} else {
++	int state = READ_ONCE(cur_work.perfmgr_state);
++	int level = READ_ONCE(rescue_freq_level);
++
++	if (state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR ||
++	    state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR_HIGH) {
++		if (level >= 0 && level <= max_freq_limit_level_limit)
++			do_freq(cpufreq_table4[level], f_left_minfreq,
++				cpufreq_table7[level], f_left_minfreq);
++	} else if (state == PERFMGR_FREQUENCY_RELEASED_ALL_STATE) {
+ 		do_maxfreq_release();
+ 	}
+ }
+ 
+ enum hrtimer_restart timercallback(struct hrtimer *timer)
+ {
+-	int timeout_now;
++	int state = READ_ONCE(cur_work.perfmgr_state);
++	int step, timeout_now;
+ 
+-	perfmgr_dbg(debug_mask, PERFMGR_POLICY,
+-		    "timercallback perfmgr_state 0x%02x cur_work.fps %d last_freq_level %d\n",
+-		    cur_work.perfmgr_state, cur_work.fps, last_freq_level);
+-	if (cur_work.perfmgr_state == PERFMGR_FREQUENCY_LIMIT_STATE) {
+-		if (timeout_r_freq_level_1)
+-			last_freq_level -= timeout_r_freq_level_1;
+-		if (last_freq_level < min_freq_limit_level_limit)
+-			last_freq_level = min_freq_limit_level_limit;
+-		if (last_freq_level > max_freq_limit_level)
+-			last_freq_level = max_freq_limit_level;
+-		cur_work.perfmgr_state = PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR;
+-		timeout_now = timeout_r_left_time_1;
+-		queue_work(cur_work.cpufreq_wq, &cur_work.queue_work);
+-		hrtimer_forward_now(&cur_work.hr_timer, ns_to_ktime((s64)timeout_now * 1000));
+-		return HRTIMER_RESTART;
+-	} else if (cur_work.perfmgr_state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR) {
+-		if (timeout_r_freq_level_2)
+-			last_freq_level -= timeout_r_freq_level_2;
+-		if (last_freq_level < min_freq_limit_level_limit)
+-			last_freq_level = min_freq_limit_level_limit;
+-		if (last_freq_level > max_freq_limit_level)
+-			last_freq_level = max_freq_limit_level;
+-		cur_work.perfmgr_state = PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR_HIGH;
+-		timeout_now = timeout_r_left_time_2;
+-		queue_work(cur_work.cpufreq_wq, &cur_work.queue_work);
+-		hrtimer_forward_now(&cur_work.hr_timer, ns_to_ktime((s64)timeout_now * 1000));
+-		return HRTIMER_RESTART;
++	if (state == PERFMGR_FREQUENCY_LIMIT_STATE) {
++		step = READ_ONCE(timeout_r_freq_level_1);
++		timeout_now = READ_ONCE(timeout_r_left_time_1);
++		state = PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR;
++	} else if (state == PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR) {
++		step = READ_ONCE(timeout_r_freq_level_2);
++		timeout_now = READ_ONCE(timeout_r_left_time_2);
++		state = PERFMGR_FREQUENCY_RELEASE_AND_SET_FLOOR_HIGH;
+ 	} else {
+-		cur_work.perfmgr_state = PERFMGR_FREQUENCY_RELEASED_ALL_STATE;
++		WRITE_ONCE(cur_work.perfmgr_state, PERFMGR_FREQUENCY_RELEASED_ALL_STATE);
+ 		queue_work(cur_work.cpufreq_wq, &cur_work.queue_work);
+ 		return HRTIMER_NORESTART;
+ 	}
++
++	WRITE_ONCE(rescue_freq_level,
++		bounded_freq_level((s64)READ_ONCE(rescue_freq_level) - step));
++	WRITE_ONCE(cur_work.perfmgr_state, state);
++	queue_work(cur_work.cpufreq_wq, &cur_work.queue_work);
++	hrtimer_forward_now(timer, ns_to_ktime((s64)max(timeout_now, 1) * 1000));
++	return HRTIMER_RESTART;
+ }
+ 
+ int perfmgr_policy_init(void)
+@@ -835,41 +831,57 @@
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (!policy) {
+ 			pr_err("%s: cpufreq policy not found for cpu%d\n", __func__, cpu);
+-			return -ESRCH;
++			ret = -ESRCH;
++			goto fail;
+ 		}
+ 		ret = freq_qos_add_request(&policy->constraints, req,
+ 					   FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
+ 		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__, ret);
+-			return ret;
++			goto fail;
+ 		}
+ 
+ 		req = &per_cpu(qos_min_req, cpu);
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (!policy) {
+ 			pr_err("%s: cpufreq policy not found for cpu%d\n", __func__, cpu);
+-			return -ESRCH;
++			ret = -ESRCH;
++			goto fail;
+ 		}
+ 		ret = freq_qos_add_request(&policy->constraints, req,
+ 					   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+ 		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n", __func__, ret);
+-			return ret;
++			goto fail;
+ 		}
+ 	}
+ 
+ 	dev_root = bus_get_dev_root(&cpu_subsys);
+ 	if (!dev_root) {
+ 		pr_err("%s: Failed to init dev_root (%d)\n", __func__, ret);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto fail;
+ 	}
+ 	perfmgr_policy_kobj = kobject_create_and_add("perfmgr_policy", &dev_root->kobj);
+ 	put_device(dev_root);
+ 	if (!perfmgr_policy_kobj) {
+ 		pr_err("%s: Failed to create perfmgr_policy_kobj\n", __func__);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto fail;
+ 	}
+ 	return 0;
++fail:
++	for_each_possible_cpu(cpu) {
++		req = &per_cpu(qos_min_req, cpu);
++		if (freq_qos_request_active(req))
++			freq_qos_remove_request(req);
++		req = &per_cpu(qos_max_req, cpu);
++		if (freq_qos_request_active(req))
++			freq_qos_remove_request(req);
++	}
++	destroy_workqueue(cur_work.cpufreq_wq);
++	cur_work.cpufreq_wq = NULL;
++	return ret;
+ }
+diff --git a/mtk_fpsgo/test_behavior.c b/mtk_fpsgo/test_behavior.c
+--- a/mtk_fpsgo/test_behavior.c
++++ b/mtk_fpsgo/test_behavior.c
+@@ -47,22 +47,22 @@
+ 
+ /* 2-stage timercallback model */
+ enum { STATE_RELEASED = 1, STATE_LIMIT = 2, STATE_FLOOR = 3, STATE_FLOOR_HIGH = 4 };
+-static int state = STATE_LIMIT, last_freq_level = 30;
++static int state = STATE_LIMIT, rescue_freq_level = 30;
+ static int timeout_r_freq_level_1 = 2, timeout_r_freq_level_2 = 2;
+ static int min_lim = 0, max_lim = 48;
+ 
+ static int sim_timercallback(void)
+ {
+ 	if (state == STATE_LIMIT) {
+-		last_freq_level -= timeout_r_freq_level_1;
+-		if (last_freq_level < min_lim) last_freq_level = min_lim;
+-		if (last_freq_level > max_lim) last_freq_level = max_lim;
++		rescue_freq_level -= timeout_r_freq_level_1;
++		if (rescue_freq_level < min_lim) rescue_freq_level = min_lim;
++		if (rescue_freq_level > max_lim) rescue_freq_level = max_lim;
+ 		state = STATE_FLOOR;
+ 		return 1; /* HRTIMER_RESTART */
+ 	} else if (state == STATE_FLOOR) {
+-		last_freq_level -= timeout_r_freq_level_2;
+-		if (last_freq_level < min_lim) last_freq_level = min_lim;
+-		if (last_freq_level > max_lim) last_freq_level = max_lim;
++		rescue_freq_level -= timeout_r_freq_level_2;
++		if (rescue_freq_level < min_lim) rescue_freq_level = min_lim;
++		if (rescue_freq_level > max_lim) rescue_freq_level = max_lim;
+ 		state = STATE_FLOOR_HIGH;
+ 		return 1; /* HRTIMER_RESTART */
+ 	} else {
+@@ -98,12 +98,12 @@
+ 	printf("[PASS] Test 1: perfmgr_remap DDR lookup & fallback\n");
+ 
+ 	/* Test 2: 2-stage hrtimer rescue transitions */
+-	assert(sim_timercallback() == 1 && state == STATE_FLOOR && last_freq_level == 28);
+-	assert(sim_timercallback() == 1 && state == STATE_FLOOR_HIGH && last_freq_level == 26);
+-	assert(sim_timercallback() == 0 && state == STATE_RELEASED && last_freq_level == 26);
+-	last_freq_level = 1;
++	assert(sim_timercallback() == 1 && state == STATE_FLOOR && rescue_freq_level == 28);
++	assert(sim_timercallback() == 1 && state == STATE_FLOOR_HIGH && rescue_freq_level == 26);
++	assert(sim_timercallback() == 0 && state == STATE_RELEASED && rescue_freq_level == 26);
++	rescue_freq_level = 1;
+ 	state = STATE_LIMIT;
+-	assert(sim_timercallback() == 1 && last_freq_level == 0); /* clamped at min_lim */
++	assert(sim_timercallback() == 1 && rescue_freq_level == 0); /* clamped at min_lim */
+ 	printf("[PASS] Test 2: perfmgr_policy 2-stage hrtimer state machine & clamping\n");
+ 
+ 	/* Test 3: migt affinity skip & group dep hooks */
+diff --git a/node_cache/node_cache.c b/node_cache/node_cache.c
+--- a/node_cache/node_cache.c
++++ b/node_cache/node_cache.c
+@@ -196,7 +196,7 @@
+ 	struct node_cache_entry *e, *tmp;
+ 	int freed = 0;
+ 
+-	if (!spin_trylock(&nc->lock))
++	if (nr_to_scan <= 0 || !spin_trylock(&nc->lock))
+ 		return 0;
+ 
+ 	if (ctx ? (!ctx->sb || nc->sb != ctx->sb) : !nc->sb) {
+@@ -212,7 +212,7 @@
+ 		nc->cur_bytes -= e->comp_len;
+ 		nc->shrink_cnt++;
+ 		freed++;
+-		if (freed >= nr_to_scan && nc->cur_bytes < nc->max_bytes)
++		if (freed >= nr_to_scan)
+ 			break;
+ 	}
+ 	spin_unlock(&nc->lock);
+@@ -403,6 +403,24 @@
+ 	}
+ 
+ 	ret = radix_tree_insert(&nc->root, entry->idx, entry);
++	if (ret == -EEXIST) {
++		/* Do not leave an older version of this node visible on a collision. */
++		struct node_cache_entry *old = radix_tree_lookup(&nc->root, idx);
++
++		if (old) {
++			unsigned long old_handle = old->handle;
++
++			nc->cur_bytes -= old->comp_len;
++			nc->cur_bytes += comp_len;
++			old->handle = handle;
++			old->comp_len = comp_len;
++			list_move_tail(&old->lru, &nc->lru);
++			spin_unlock(&nc->lock);
++			kmem_cache_free(node_cache_slab, entry);
++			zs_free(node_cache_pool, old_handle);
++			return;
++		}
++	}
+ 	if (ret)
+ 		goto err_unlock;
+ 
+@@ -1074,26 +1092,28 @@
+ 	if (ret)
+ 		goto err_vh_rm_fail;
+ 
+-	ret = register_trace_android_vh_do_new_mount_fc(vh_do_new_mount_fc, NULL);
++	/* Install the last fallible hook before any mount can attach a cache. */
++	ret = register_trace_android_vh_put_super(vh_put_super, NULL);
+ 	if (ret)
+ 		goto err_vh_get_folio;
+ 
+-	ret = register_trace_android_vh_put_super(vh_put_super, NULL);
++	ret = register_trace_android_vh_do_new_mount_fc(vh_do_new_mount_fc, NULL);
+ 	if (ret)
+-		goto err_vh_mount;
++		goto err_vh_put_super;
+ 
+ 	node_cache_try_attach_existing();
+ 	printk("node_cache module insmod success\n");
+ 	return 0;
+ 
+-err_vh_mount:
+-	unregister_trace_android_vh_do_new_mount_fc(vh_do_new_mount_fc, NULL);
++err_vh_put_super:
++	unregister_trace_android_vh_put_super(vh_put_super, NULL);
+ err_vh_get_folio:
+ 	unregister_trace_android_vh_filemap_get_folio_end(vh_filemap_get_folio_end, NULL);
+ err_vh_rm_fail:
+ 	unregister_trace_android_vh_remove_mapping_failed(vh_remove_mapping_failed, NULL);
+ err_vh_rm:
+ 	unregister_trace_android_vh_remove_mapping(vh_remove_mapping, NULL);
++	tracepoint_synchronize_unregister();
+ err_sysfs:
+ 	sysfs_remove_group(kernel_kobj, &node_cache_attr_group);
+ err_shrinker:
+@@ -1112,7 +1132,6 @@
+ 	kmem_cache_destroy(node_cache_slab);
+ out_err:
+ 	pr_err("Unable to init node_cache: %d\n", ret);
+-	printk("node_cache module insmod success\n");
+ 	return ret;
+ }
+ 
+diff --git a/os_cpu_perf_actuator/perf_actuator.c b/os_cpu_perf_actuator/perf_actuator.c
+--- a/os_cpu_perf_actuator/perf_actuator.c
++++ b/os_cpu_perf_actuator/perf_actuator.c
+@@ -141,12 +141,15 @@
+ 		return err;
+ 	}
+ 
+-	pr_info("perf_actuator: init success!\n");
+-	return xr_fbt_dev_init();
++	err = xr_fbt_dev_init();
++	if (err)
++		misc_deregister(&perf_actuator_device);
++	return err;
+ }
+ 
+ static void __exit perf_actuator_dev_exit(void)
+ {
++	xr_fbt_dev_exit();
+ 	misc_deregister(&perf_actuator_device);
+ }
+ 
+diff --git a/os_cpu_perf_actuator/xr_fbt.c b/os_cpu_perf_actuator/xr_fbt.c
+--- a/os_cpu_perf_actuator/xr_fbt.c
++++ b/os_cpu_perf_actuator/xr_fbt.c
+@@ -87,8 +87,12 @@
+ }
+ EXPORT_SYMBOL_GPL(unregister_xr_fbt);
+ 
++static DEFINE_MUTEX(xr_qos_lock);
++
+ int ioctl_to_metis(void __user *uarg, unsigned int idx)
+ {
++	u64 old, val, observed;
++	int ret = 0;
+ 	struct xr_fbt_qos_req req = { };
+ 	struct task_struct *p;
+ 	u32 qos, sched_mode, old_qos;
+@@ -140,52 +144,60 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	old_qos = (u32)(p->android_oem_data1[XR_FBT_OEM_SLOT] & 0xfULL);
+-	if (old_qos == qos) {
+-		rcu_read_unlock();
+-		pr_err("set qos: qos level is same\n");
+-		return 0;
+-	}
+-
+ 	get_task_struct(p);
+ 	rcu_read_unlock();
+ 
+-	if (qos == 0) {
+-		struct sched_param param = { .sched_priority = 0 };
+-		u32 oem = (u32)p->android_oem_data1[XR_FBT_OEM_SLOT];
+-
+-		if (oem & BIT(4)) {
+-			clean_vip_task_common(p, XR_FBT_VIP_FLAG_RT);
+-			sched_setscheduler_nocheck(p,
+-				SCHED_RESET_ON_FORK | ((oem >> 14) & 0x7U),
+-				&param);
+-		} else if (oem & BIT(5)) {
+-			clean_vip_task_common(p, XR_FBT_VIP_FLAG_NORMAL);
+-		}
+-		p->android_oem_data1[XR_FBT_OEM_SLOT] &= ~0x1ffffULL;
+-	} else if (qos >= 6) {
+-		u64 val = p->android_oem_data1[XR_FBT_OEM_SLOT];
+-
+-		val = (val & ~0x3fULL) | (req.qos_cfg & 0x3fU);
+-		p->android_oem_data1[XR_FBT_OEM_SLOT] = val;
+-
+-		if (req.qos_cfg & BIT(4)) {
++	mutex_lock(&xr_qos_lock);
++	old = READ_ONCE(p->android_oem_data1[XR_FBT_OEM_SLOT]);
++	old_qos = old & 0xf;
++	if ((qos && qos < 6) ||
++	    (old_qos == qos && (!qos || (old & 0x3f) == (req.qos_cfg & 0x3f))))
++		goto out;
++
++	val = qos ? (req.qos_cfg & 0x3f) : 0;
++	if ((old & BIT(4)) && !(val & BIT(4))) {
++		u32 policy = (old >> 14) & 7;
++		struct sched_param param = { };
++
++		if (policy == SCHED_RR || policy == SCHED_FIFO)
++			param.sched_priority = MAX_RT_PRIO - 1 - ((old >> 6) & 0xff);
++		ret = sched_setscheduler_nocheck(p, policy | SCHED_RESET_ON_FORK, &param);
++		if (ret)
++			goto out;
++		clean_vip_task_common(p, XR_FBT_VIP_FLAG_RT);
++	}
++	if (val & BIT(4)) {
++		if (old & BIT(4)) {
++			/* Retain the pre-boost state across successive RT levels. */
++			val |= old & 0x1ffc0ULL;
++		} else {
+ 			struct sched_param param = { .sched_priority = 1 };
++			u32 policy = READ_ONCE(p->policy);
+ 
+-			val &= ~0x1ffc0ULL;
+-			val |= ((u64)(p->prio & 0xffU) << 6) |
+-			       ((u64)(p->policy & 0x7U) << 14);
+-			p->android_oem_data1[XR_FBT_OEM_SLOT] = val;
++			if (policy == SCHED_DEADLINE) {
++				ret = -EINVAL;
++				goto out;
++			}
++			val |= ((u64)(READ_ONCE(p->normal_prio) & 0xff) << 6) |
++			       ((u64)(policy & 7) << 14);
++			ret = sched_setscheduler_nocheck(p, SCHED_RR | SCHED_RESET_ON_FORK, &param);
++			if (ret)
++				goto out;
+ 			set_vip_task_common(p, XR_FBT_VIP_FLAG_RT);
+-			sched_setscheduler_nocheck(p,
+-				SCHED_RR | SCHED_RESET_ON_FORK, &param);
+-		} else if (req.qos_cfg & BIT(5)) {
+-			set_vip_task_common(p, XR_FBT_VIP_FLAG_NORMAL);
+ 		}
+ 	}
+-
++	if ((old & BIT(5)) && !(val & BIT(5)))
++		clean_vip_task_common(p, XR_FBT_VIP_FLAG_NORMAL);
++	if ((val & BIT(5)) && !(old & BIT(5)))
++		set_vip_task_common(p, XR_FBT_VIP_FLAG_NORMAL);
++	do {
++		observed = READ_ONCE(p->android_oem_data1[XR_FBT_OEM_SLOT]);
++	} while (cmpxchg(&p->android_oem_data1[XR_FBT_OEM_SLOT], observed,
++			 (observed & ~0x1ffffULL) | val) != observed);
++out:
++	mutex_unlock(&xr_qos_lock);
+ 	put_task_struct(p);
+-	return 0;
++	return ret;
+ }
+ 
+ static long xr_fbt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+diff --git a/panel-o88-42-02-0a-dsc-vdo/include/uapi/drm/mi_disp.h b/panel-o88-42-02-0a-dsc-vdo/include/uapi/drm/mi_disp.h
+--- a/panel-o88-42-02-0a-dsc-vdo/include/uapi/drm/mi_disp.h
++++ b/panel-o88-42-02-0a-dsc-vdo/include/uapi/drm/mi_disp.h
+@@ -606,6 +606,10 @@
+ 		return "repaint status";
+ 	case DISP_FEATURE_VIDLE:
+ 		return "vidle";
++	case DISP_FEATURE_LAYER_HAS_AOD:
++		return "layer_has_aod";
++	case DISP_FEATURE_EARLY_SCREEN_STATUS:
++		return "early_screen_status";
+ 	default:
+ 		return "Unknown";
+ 	}
+@@ -897,6 +901,10 @@
+ 		return "repaint status";
+ 	case DISP_FEATURE_VIDLE:
+ 		return "vidle";
++	case DISP_FEATURE_LAYER_HAS_AOD:
++		return "layer_has_aod";
++	case DISP_FEATURE_EARLY_SCREEN_STATUS:
++		return "early_screen_status";
+ 	default:
+ 		return "Unknown";
+ 	}
+diff --git a/panel-o88-42-02-0a-dsc-vdo/panel-o88-42-02-0a-dsc-vdo.c b/panel-o88-42-02-0a-dsc-vdo/panel-o88-42-02-0a-dsc-vdo.c
+--- a/panel-o88-42-02-0a-dsc-vdo/panel-o88-42-02-0a-dsc-vdo.c
++++ b/panel-o88-42-02-0a-dsc-vdo/panel-o88-42-02-0a-dsc-vdo.c
+@@ -61,6 +61,7 @@
+ static struct lcm *panel_ctx;
+ static bool is_lcm_connected;
+ static struct regulator *disp_vddi;
++static bool vddi_enabled;
+ static atomic_t doze_enable = ATOMIC_INIT(0);
+ static int last_non_zero_bl_level = 511;
+ 
+@@ -105,12 +106,8 @@
+ 
+ static int lcm_panel_vddi_regulator_init(struct device *dev)
+ {
+-	static int vio18_regulator_inited;
+ 	int ret = 0;
+ 
+-	if (vio18_regulator_inited)
+-		return ret;
+-
+ 	disp_vddi = regulator_get(dev, "vcn18io");
+ 	if (IS_ERR(disp_vddi)) {
+ 		ret = PTR_ERR(disp_vddi);
+@@ -119,53 +116,47 @@
+ 		return ret;
+ 	}
+ 
+-	vio18_regulator_inited = 1;
+ 	return ret;
+ }
+ 
+ static void lcm_panel_vddi_enable(struct device *dev)
+ {
+ 	int ret = 0;
+-	int status = 0;
+-	static bool vio18_start_up = true;
+-
+-	pr_info("%s +\n", __func__);
+-	if (disp_vddi == NULL)
++	if (!disp_vddi || vddi_enabled)
+ 		return;
+ 
+ 	ret = regulator_set_voltage(disp_vddi, 1900000, 1900000);
+ 	if (ret < 0)
+ 		pr_err("set voltage disp_vddi fail, ret = %d\n", ret);
+ 
+-	status = regulator_is_enabled(disp_vddi);
+-	pr_info("%s regulator_is_enabled = %d, vio18_start_up = %d\n",
+-		__func__, status, vio18_start_up);
+-	if (!status || vio18_start_up) {
+-		ret = regulator_enable(disp_vddi);
+-		if (ret < 0)
+-			pr_err("enable regulator disp_vddi fail, ret = %d\n", ret);
+-		vio18_start_up = false;
+-	}
+-	pr_info("%s -\n", __func__);
++	ret = regulator_enable(disp_vddi);
++	if (ret < 0)
++		dev_err(dev, "enable regulator disp_vddi failed: %d\n", ret);
++	else
++		vddi_enabled = true;
+ }
+ 
+ static void lcm_panel_vddi_disable(struct device *dev)
+ {
+-	int ret = 0;
+-	int status = 0;
++	int ret;
+ 
+-	pr_info("%s +\n", __func__);
+-	if (disp_vddi == NULL)
++	if (!disp_vddi || !vddi_enabled)
+ 		return;
++	ret = regulator_disable(disp_vddi);
++	if (ret < 0)
++		dev_err(dev, "disable regulator disp_vddi failed: %d\n", ret);
++	else
++		vddi_enabled = false;
++}
+ 
+-	status = regulator_is_enabled(disp_vddi);
+-	pr_info("%s regulator_is_enabled = %d\n", __func__, status);
+-	if (status) {
+-		ret = regulator_disable(disp_vddi);
+-		if (ret < 0)
+-			pr_err("disable regulator disp_vddi fail, ret = %d\n", ret);
++static void lcm_panel_vddi_put(struct device *dev)
++{
++	if (disp_vddi) {
++		lcm_panel_vddi_disable(dev);
++		regulator_put(disp_vddi);
++		disp_vddi = NULL;
++		vddi_enabled = false;
+ 	}
+-	pr_info("%s -\n", __func__);
+ }
+ 
+ static void push_table(struct lcm *ctx, struct LCM_setting_table *table,
+@@ -228,6 +219,9 @@
+ 	struct lcm *ctx = panel_to_lcm(panel);
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 
++	if (!dsi)
++		return -ENODEV;
++
+ 	if (!ctx->prepared)
+ 		return 0;
+ 
+@@ -273,6 +267,9 @@
+ {
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 
++	if (!dsi)
++		return;
++
+ 	pr_info("%s+\n", __func__);
+ 
+ 	ctx->reset_gpio = devm_gpiod_get(ctx->dev, "reset", GPIOD_OUT_LOW);
+@@ -309,6 +306,9 @@
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 	int ret;
+ 
++	if (!dsi)
++		return -ENODEV;
++
+ 	pr_info("%s\n", __func__);
+ 	if (ctx->prepared)
+ 		return 0;
+@@ -375,6 +375,9 @@
+ 	struct lcm *ctx = panel_to_lcm(panel);
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 
++	if (!dsi)
++		return -ENODEV;
++
+ 	if (ctx->prepared)
+ 		return 0;
+ 
+@@ -420,6 +423,9 @@
+ 	struct lcm *ctx = panel_to_lcm(panel);
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 
++	if (!dsi)
++		return -ENODEV;
++
+ 	if (ctx->prepared)
+ 		return 0;
+ 
+@@ -666,9 +672,11 @@
+ 	struct lcm *ctx = panel_to_lcm(panel);
+ 	struct mtk_dsi *dsi = container_of(connector, struct mtk_dsi, conn);
+ 
++	if (!m_dst || !ext)
++		return -EINVAL;
+ 	pr_info("%s drm_mode_vrefresh = %d, m->hdisplay = %d\n",
+ 		__func__, drm_mode_vrefresh(m_dst), m_dst->hdisplay);
+-	dst_fps = m_dst ? drm_mode_vrefresh(m_dst) : -EINVAL;
++	dst_fps = drm_mode_vrefresh(m_dst);
+ 
+ 	if (dst_fps == 60) {
+ 		ext->params = &ext_params_60hz;
+@@ -934,7 +942,7 @@
+ 	if (!ctx->enabled)
+ 		pr_err("%s: panel isn't enabled\n", __func__);
+ 	else
+-		mi_disp_panel_ddic_send_cmd(gir_off_set, ARRAY_SIZE(gir_off_set), 0);
++		ret = mi_disp_panel_ddic_send_cmd(gir_off_set, ARRAY_SIZE(gir_off_set), 0);
+ err:
+ 	pr_info("%s: -\n", __func__);
+ 	return ret;
+@@ -1245,6 +1253,9 @@
+ 	struct mtk_dsi *dsi = mi_get_primary_dsi_display();
+ 	unsigned int format = FORMAT_BLOCK | FORMAT_LP_MODE;
+ 
++	if (!dsi)
++		return;
++
+ 	if (dsi->mi_cfg.feature_val[DISP_FEATURE_CABC] == mode) {
+ 		pr_info("CABC is the same, return\n");
+ 		return;
+@@ -1318,19 +1329,12 @@
+ 
+ int panel_get_sn_info(struct drm_panel *panel, char *buf, size_t size)
+ {
+-	int count = 0, i = 0;
+-	u8 rx_buf[12] = {0x00};
++	size_t n = sizeof(panel_sn_cmdline) - 1;
+ 
+-	pr_info("%s: %s+\n", __func__, panel_sn_cmdline);
+-	for (i = 0; i < 12; i++)
+-		sscanf(panel_sn_cmdline + i, "%c", &rx_buf[i]);
+-	for (i = 0; i < 12; i++) {
+-		buf[i] = rx_buf[i];
+-		pr_info("%s: rx_buf[%d]= %c\n", __func__, i, buf[i]);
+-		count++;
+-	}
+-	pr_info("%s: -\n", __func__);
+-	return count;
++	if (!buf || size < n)
++		return -EINVAL;
++	memcpy(buf, panel_sn_cmdline, n);
++	return n;
+ }
+ 
+ static struct mtk_panel_funcs ext_funcs = {
+@@ -1393,7 +1397,7 @@
+ 
+ 	connector->display_info.width_mm = PHYSICAL_WIDTH / 1000;
+ 	connector->display_info.height_mm = PHYSICAL_HEIGHT / 1000;
+-	return 1;
++	return 7;
+ }
+ 
+ static const struct drm_panel_funcs lcm_drm_funcs = {
+@@ -1414,27 +1418,26 @@
+ 
+ 	pr_info("%s o88-42-02-0a-dsc +\n", __func__);
+ 	dsi_node = of_get_parent(dev->of_node);
+-	if (dsi_node) {
+-		endpoint = of_graph_get_next_endpoint(dsi_node, NULL);
+-		if (endpoint) {
+-			remote_node = of_graph_get_remote_port_parent(endpoint);
+-			if (!remote_node) {
+-				pr_info("No panel connected,skip probe lcm\n");
+-				return -ENODEV;
+-			}
+-			pr_info("device node name:%s\n", remote_node->name);
+-		}
+-	}
++	if (!dsi_node)
++		return -ENODEV;
++	endpoint = of_graph_get_next_endpoint(dsi_node, NULL);
++	of_node_put(dsi_node);
++	if (!endpoint)
++		return -ENODEV;
++	remote_node = of_graph_get_remote_port_parent(endpoint);
++	of_node_put(endpoint);
++	if (!remote_node)
++		return -ENODEV;
+ 	if (remote_node != dev->of_node) {
+-		pr_info("%s+ skip probe due to not current lcm\n", __func__);
++		of_node_put(remote_node);
+ 		return -ENODEV;
+ 	}
++	of_node_put(remote_node);
+ 
+ 	ctx = devm_kzalloc(dev, sizeof(struct lcm), GFP_KERNEL);
+ 	if (!ctx)
+ 		return -ENOMEM;
+ 
+-	panel_ctx = ctx;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 
+ 	ctx->dev = dev;
+@@ -1518,17 +1521,25 @@
+ 
+ 	ret = mipi_dsi_attach(dsi);
+ 	if (ret < 0)
+-		drm_panel_remove(&ctx->panel);
++		goto err_panel;
+ 
+ 	get_build_id();
+ 
+ 	ret = mtk_panel_ext_create(dev, &ext_params_60hz, &ext_funcs, &ctx->panel);
+-	if (ret < 0)
+-		return ret;
++	if (ret < 0) {
++		mipi_dsi_detach(dsi);
++		goto err_panel;
++	}
+ 
++	panel_ctx = ctx;
+ 	this_panel = &ctx->panel;
+ 	pr_info("%s o88-42-02-0a-dsc-vdo -\n", __func__);
+ 	return ret;
++
++err_panel:
++	drm_panel_remove(&ctx->panel);
++	lcm_panel_vddi_put(dev);
++	return ret;
+ }
+ 
+ static void lcm_remove(struct mipi_dsi_device *dsi)
+@@ -1540,6 +1551,9 @@
+ 	drm_panel_remove(&ctx->panel);
+ 	mtk_panel_detach(ext_ctx);
+ 	mtk_panel_remove(ext_ctx);
++	lcm_panel_vddi_put(&dsi->dev);
++	this_panel = NULL;
++	panel_ctx = NULL;
+ }
+ 
+ static const struct of_device_id lcm_of_match[] = {
+@@ -1559,6 +1573,7 @@
+ };
+ module_mipi_dsi_driver(lcm_driver);
+ 
++module_param_string(panel_sn, panel_sn_cmdline, sizeof(panel_sn_cmdline), 0600);
+ module_param_string(oled_wp, oled_wp_cmdline, sizeof(oled_wp_cmdline), 0600);
+ MODULE_PARM_DESC(oled_wp, "oled_wp=<white_point_info>");
+ 
+diff --git a/rss_monitor/rss_monitor.c b/rss_monitor/rss_monitor.c
+--- a/rss_monitor/rss_monitor.c
++++ b/rss_monitor/rss_monitor.c
+@@ -56,6 +56,7 @@
+ struct rss_track_entry {
+ 	struct hlist_node hnode;
+ 	pid_t tgid;
++	spinlock_t sample_lock;
+ 	int last_rss[NR_MM_COUNTERS];
+ 	int reserved;
+ 	unsigned long last_report_jiffies;
+@@ -144,17 +145,23 @@
+ 	return strcmp(comm, "dumpsys") == 0;
+ }
+ 
++static DEFINE_SPINLOCK(rss_rate_lock);
++
+ static bool rss_rate_allow(void)
+ {
+ 	unsigned long now = jiffies;
+ 	int cnt;
+ 
++	unsigned long flags;
++
++	spin_lock_irqsave(&rss_rate_lock, flags);
+ 	if (time_after(now, rss_mon.rate_window_start + HZ)) {
+ 		atomic_set(&rss_mon.events_this_sec, 0);
+ 		rss_mon.rate_window_start = now;
+ 	}
+ 
+ 	cnt = atomic_inc_return(&rss_mon.events_this_sec);
++	spin_unlock_irqrestore(&rss_rate_lock, flags);
+ 	if ((unsigned long)cnt > rss_mon.event_threshold) {
+ 		atomic_inc(&rss_mon.dropped_events);
+ 		if (static_branch_unlikely(&rss_mon.debug_key))
+@@ -323,6 +330,7 @@
+ 	entry->last_rss[MM_SWAPENTS] = (int)get_mm_counter(mm, MM_SWAPENTS);
+ 	entry->last_rss[MM_SHMEMPAGES] = (int)get_mm_counter(mm, MM_SHMEMPAGES);
+ 	entry->reserved = 0;
++	spin_lock_init(&entry->sample_lock);
+ 	entry->last_report_jiffies = 0;
+ 
+ 	spin_lock(&rss_mon.ht_lock);
+@@ -375,13 +383,19 @@
+ 	hash_for_each_possible_rcu(rss_mon.ht, entry, hnode, tgid) {
+ 		if (entry->tgid == tgid) {
+ 			int cur = (int)get_mm_counter(mm, member);
+-			int prev = entry->last_rss[member];
+-			int delta = abs(cur - prev);
++			int prev;
++			unsigned long flags, delta;
++
++			if (!spin_trylock_irqsave(&entry->sample_lock, flags))
++				goto out;
++			prev = entry->last_rss[member];
++			delta = abs((long)cur - prev);
+ 
+ 			if ((unsigned long)delta >= rss_mon.rss_threshold_pages) {
+ 				if (rss_check_and_report(entry, task, member, prev, cur))
+ 					entry->last_rss[member] = cur;
+ 			}
++			spin_unlock_irqrestore(&entry->sample_lock, flags);
+ 			goto out;
+ 		}
+ 	}
+@@ -516,7 +530,7 @@
+ 		return ret;
+ 
+ 	rss_mon.rss_threshold_kb = val;
+-	rss_mon.rss_threshold_pages = (val << 10) >> PAGE_SHIFT;
++	rss_mon.rss_threshold_pages = val >> (PAGE_SHIFT - 10);
+ 	return count;
+ }
+ 
+@@ -586,6 +600,7 @@
+ 	if (val != 0 && val != 1)
+ 		return -EINVAL;
+ 
++	mutex_lock(&rss_enable_mutex);
+ 	if (val && !rss_mon.debug) {
+ 		static_branch_enable(&rss_mon.debug_key);
+ 		rss_mon.debug = 1;
+@@ -593,6 +608,7 @@
+ 		static_branch_disable(&rss_mon.debug_key);
+ 		rss_mon.debug = 0;
+ 	}
++	mutex_unlock(&rss_enable_mutex);
+ 	return count;
+ }
+ 
+@@ -778,42 +794,45 @@
+ 	if (ret)
+ 		goto err_wq;
+ 
+-	rss_mon.proc_dir = proc_mkdir("rss_monitor", NULL);
+-	if (!rss_mon.proc_dir) {
+-		ret = -ENOMEM;
+-		goto err_genl;
+-	}
+-
+-	if (!proc_create("enable", 0644, rss_mon.proc_dir, &proc_enable_ops) ||
+-	    !proc_create("rss_threshold", 0644, rss_mon.proc_dir, &proc_rss_threshold_ops) ||
+-	    !proc_create("time_threshold", 0644, rss_mon.proc_dir, &proc_time_threshold_ops) ||
+-	    !proc_create("debug", 0644, rss_mon.proc_dir, &proc_debug_ops) ||
+-	    !proc_create("event_threshold", 0644, rss_mon.proc_dir, &proc_event_threshold_ops) ||
+-	    !proc_create("max_pending_works", 0644, rss_mon.proc_dir, &proc_max_pending_works_ops) ||
+-	    !proc_create("stats", 0644, rss_mon.proc_dir, &proc_stats_ops)) {
+-		ret = -ENOMEM;
+-		goto err_proc;
+-	}
+-
+ 	for_each_kernel_tracepoint(lookup_tracepoints, NULL);
+ 	for (i = 0; i < ARRAY_SIZE(interests); i++) {
+ 		if (!interests[i].tp) {
+ 			pr_err("rss_monitor: tracepoint %s not found\n",
+ 			       interests[i].name);
+ 			ret = -ENOENT;
+-			goto err_proc;
++			goto err_genl;
+ 		}
+ 	}
+ 
+ 	ret = tracepoint_probe_register(interests[1].tp, interests[1].func, NULL);
+ 	if (ret)
++		goto err_genl;
++
++	rss_mon.proc_dir = proc_mkdir("rss_monitor", NULL);
++	if (!rss_mon.proc_dir) {
++		ret = -ENOMEM;
++		goto err_exit_probe;
++	}
++
++	if (!proc_create("rss_threshold", 0644, rss_mon.proc_dir, &proc_rss_threshold_ops) ||
++	    !proc_create("time_threshold", 0644, rss_mon.proc_dir, &proc_time_threshold_ops) ||
++	    !proc_create("debug", 0644, rss_mon.proc_dir, &proc_debug_ops) ||
++	    !proc_create("event_threshold", 0644, rss_mon.proc_dir, &proc_event_threshold_ops) ||
++	    !proc_create("max_pending_works", 0644, rss_mon.proc_dir, &proc_max_pending_works_ops) ||
++	    !proc_create("stats", 0644, rss_mon.proc_dir, &proc_stats_ops) ||
++	    !proc_create("enable", 0644, rss_mon.proc_dir, &proc_enable_ops)) {
++		ret = -ENOMEM;
+ 		goto err_proc;
++	}
+ 
+ 	pr_err("rss_monitor: loaded\n");
+ 	return 0;
+ 
+ err_proc:
+ 	proc_remove(rss_mon.proc_dir);
++err_exit_probe:
++	tracepoint_probe_unregister(interests[1].tp, interests[1].func, NULL);
++	tracepoint_synchronize_unregister();
+ err_genl:
+ 	genl_unregister_family(&rss_mon_genl_family);
+ err_wq:
+diff --git a/scheduler/common.c b/scheduler/common.c
+--- a/scheduler/common.c
++++ b/scheduler/common.c
+@@ -115,6 +115,7 @@
+ 		ret |= of_property_read_u32_index(dn, EAS_PROP_OFFS_THERMAL_S, 0,
+ 					&info->offs_thermal_limit_s);
+ 		info->available = !ret;
++		of_node_put(dn);
+ 		pr_info("Get info: base_addr=0x%x, cap=0x%x, thermal=0x%x, avai=%d\n",
+ 					info->csram_base, info->offs_cap,
+ 					info->offs_thermal_limit_s, info->available);
+diff --git a/scheduler/eas/eas_adpf.c b/scheduler/eas/eas_adpf.c
+--- a/scheduler/eas/eas_adpf.c
++++ b/scheduler/eas/eas_adpf.c
+@@ -24,14 +24,13 @@
+ 
+ int sched_adpf_callback(struct _SESSION *session)
+ {
+-	unsigned int cmd = session->cmd;
+-	unsigned int sid = session->sid;
++	unsigned int cmd, sid;
+ 	int i = 0;
+ 	unsigned int grp_mode = GP_MODE_0;
+ #if IS_ENABLED(CONFIG_MTK_SCHED_GROUP_AWARE)
+ 	unsigned int adpf_ratio = 0;
+-	unsigned int durationNanos = 0;
+-	unsigned int targetDurationNanos = 0;
++	long durationNanos, targetDurationNanos;
++	struct _SESSION_WORK_DURATION *sample;
+ #endif
+ 	bool vip_enable = sched_vip_enable_get();
+ #if IS_ENABLED(CONFIG_MTK_SCHED_GROUP_AWARE)
+@@ -44,6 +43,15 @@
+ 	if(!eas_adpf_enable)
+ 		return 0;
+ 
++	if (!session)
++		return -EINVAL;
++	cmd = session->cmd;
++	sid = session->sid;
++	if ((cmd == ADPF_CREATE_HINT_SESSION || cmd == ADPF_CLOSE ||
++	     cmd == ADPF_SET_THREADS) && (session->threadIds_size < 0 ||
++	     session->threadIds_size > ARRAY_SIZE(session->threadIds)))
++		return -EINVAL;
++
+ 	switch(cmd) {
+ 	case ADPF_CREATE_HINT_SESSION:
+ 		if(sid >= ADPF_MAX_SESSION) {
+@@ -68,16 +76,23 @@
+ 		//TODO
+ 		break;
+ 	case ADPF_REPORT_ACTUAL_WORK_DURATION:
+-		if(sid >= ADPF_MAX_SESSION || session->work_duration_size <= 0) {
++		if(sid >= ADPF_MAX_SESSION || session->work_duration_size <= 0 ||
++		   session->work_duration_size > ARRAY_SIZE(session->workDuration)) {
+ 			pr_debug("[%s] sid error: %d cmd: %d", __func__, sid, cmd);
+ 			return -1;
+ 		}
+ #if IS_ENABLED(CONFIG_MTK_SCHED_GROUP_AWARE)
+ 		mutex_lock(&adpf_mutex);
+-		durationNanos = session->workDuration[session->work_duration_size - 1]->durationNanos;
++		sample = session->workDuration[session->work_duration_size - 1];
++		if (!sample) {
++			mutex_unlock(&adpf_mutex);
++			return -EINVAL;
++		}
++		durationNanos = sample->durationNanos;
+ 		targetDurationNanos = session->targetDurationNanos;
+ 		if(durationNanos > 0 && targetDurationNanos > 0) {
+-			adpf_ratio = (durationNanos * 1024) / targetDurationNanos;
++			adpf_ratio = durationNanos >= targetDurationNanos ? 1024 :
++				mul_u64_u64_div_u64(durationNanos, 1024, targetDurationNanos);
+ 			set_group_active_ratio_cap(GROUP_ID_2, adpf_ratio);
+ 		} else {
+ 			set_group_active_ratio_cap(GROUP_ID_2, 0);
+diff --git a/scheduler/eas/eas_plus.c b/scheduler/eas/eas_plus.c
+--- a/scheduler/eas/eas_plus.c
++++ b/scheduler/eas/eas_plus.c
+@@ -484,6 +484,7 @@
+ 	dvfs_node = of_find_node_by_name(NULL, "cpuhvfs");
+ 	if (dvfs_node != NULL) {
+ 		pdev_temp = of_find_device_by_node(dvfs_node);
++		of_node_put(dvfs_node);
+ 		if (pdev_temp == NULL) {
+ 			pr_info("failed to find pdev @ %s\n", __func__);
+ 			return -EINVAL;
+@@ -495,10 +496,12 @@
+ 			sram_base_addr =
+ 				ioremap(csram_res->start + OFFS_THERMAL_LIMIT_S, THERMAL_INFO_SIZE);
+ 		else {
++			put_device(&pdev_temp->dev);
+ 			pr_info("%s can't get resource\n", __func__);
+ 			return -ENODEV;
+ 		}
+ 
++		put_device(&pdev_temp->dev);
+ 		if (!sram_base_addr) {
+ 			pr_info("Remap thermal info failed in cpuhvfs node\n");
+ 
+diff --git a/scheduler/eas/eas_trace.h b/scheduler/eas/eas_trace.h
+--- a/scheduler/eas/eas_trace.h
++++ b/scheduler/eas/eas_trace.h
+@@ -306,7 +306,7 @@
+ 		long gear_max_util, unsigned long pd_max_util,
+ 		long gear_volt, long pd_volt, long dsu_volt, long extern_volt),
+ 
+-	TP_ARGS(dst_cpu, gear_id, pd_mask, wl, pwr_eff, shared_buck_mode, pd_max_util, gear_max_util,
++	TP_ARGS(dst_cpu, gear_id, pd_mask, wl, pwr_eff, shared_buck_mode, gear_max_util, pd_max_util,
+ 			gear_volt, pd_volt, dsu_volt, extern_volt),
+ 
+ 	TP_STRUCT__entry(
+@@ -603,7 +603,7 @@
+ 		__entry->idle_h_nr_running = rq->idle_h_nr_running;
+ 		__entry->last_update_time = rq->avg.last_update_time;
+ 		__entry->load_sum = rq->avg.load_sum;
+-		__entry->runnable_sum = rq->avg.load_sum;
++		__entry->runnable_sum = rq->avg.runnable_sum;
+ 		__entry->util_sum = rq->avg.util_sum;
+ 		__entry->period_contrib = rq->avg.period_contrib;
+ 		__entry->load_avg = rq->avg.load_avg;
+diff --git a/scheduler/eas/flt_cal.c b/scheduler/eas/flt_cal.c
+--- a/scheduler/eas/flt_cal.c
++++ b/scheduler/eas/flt_cal.c
+@@ -608,7 +608,7 @@
+ 		if (is_flt_group_id)
+ 			fsrq->group_nr_running[flt_groupid]++;
+ 	}
+-	metis_tp_fixup_cumulative_runnable_avg_hook(rq, p, fts->demand, 0,
++	metis_tp_fixup_cumulative_runnable_avg_hook(rq, p, fts->util_demand, 0,
+ 						    LAYERED_LOAD_INC, NULL, 0);
+ 	if (trace_sched_enq_deq_task_enabled())
+ 		trace_sched_enq_deq_task(p, 1, cpumask_bits(&p->cpus_mask)[0], fsrq);
+@@ -649,7 +649,7 @@
+ 				fsrq->group_nr_running[flt_groupid]--;
+ 		}
+ 	}
+-	metis_tp_fixup_cumulative_runnable_avg_hook(rq, p, -(s64)fts->demand, 0,
++	metis_tp_fixup_cumulative_runnable_avg_hook(rq, p, -(s64)fts->util_demand, 0,
+ 						    LAYERED_LOAD_DEC, NULL, 0);
+ 	if (trace_sched_enq_deq_task_enabled())
+ 		trace_sched_enq_deq_task(p, 0, cpumask_bits(&p->cpus_mask)[0], fsrq);
+@@ -684,10 +684,13 @@
+ 	u32 *util_sum_hist = &fts->util_sum_history[0];
+ 	u32 *util_avg_hist = &fts->util_avg_history[0];
+ 	int ridx, widx;
++	u64 history_total = 0;
++	u32 next_util;
+ 	u32 max = 0, util_sum_max = 0, util_avg_max = 0;
+ 	struct flt_rq *fsrq = &per_cpu(flt_rq, rq->cpu);
+ 
+-	if (!runtime || is_idle_task(p) || !samples)
++	if (!runtime || is_idle_task(p) || samples <= 0 || !sched_ravg_window ||
++	    !sched_ravg_hist_size || sched_ravg_hist_size > ARRAY_SIZE(fts->sum_history))
+ 		goto done;
+ 
+ 	widx = sched_ravg_hist_size - 1;
+@@ -729,9 +732,21 @@
+ 		if (util_avg_hist[widx] > util_avg_max)
+ 			util_avg_max = util_avg_hist[widx];
+ 	}
++	/* Global17 update_history averages util_avg_history, then scales
++	 * max(current sum, history mean) into the units expected by Metis.
++	 */
++	for (ridx = 0; ridx < sched_ravg_hist_size; ridx++)
++		history_total += util_avg_hist[ridx];
++	next_util = max_t(u32, fts->util_sum,
++		div_u64(history_total, sched_ravg_hist_size));
++	next_util = div64_u64((u64)next_util << SCHED_CAPACITY_SHIFT,
++			      sched_ravg_window);
++	if (p->on_rq == TASK_ON_RQ_QUEUED)
++		metis_tp_fixup_cumulative_runnable_avg_hook(rq, p,
++			(s64)next_util - fts->util_demand, 0,
++			LAYERED_LOAD_UPDATE, NULL, 0);
++	fts->util_demand = next_util;
+ 	fts->util_sum = 0;
+-	metis_tp_fixup_cumulative_runnable_avg_hook(rq, p, 0, 0,
+-						    LAYERED_LOAD_UPDATE, NULL, 0);
+ done:
+ 	if (trace_sched_update_history_enabled())
+ 		trace_sched_update_history(rq, p, runtime, samples,
+diff --git a/scheduler/eas/flt_init.c b/scheduler/eas/flt_init.c
+--- a/scheduler/eas/flt_init.c
++++ b/scheduler/eas/flt_init.c
+@@ -435,6 +435,7 @@
+ 	}
+ 
+ 	pdev_temp = of_find_device_by_node(flt_node);
++	of_node_put(flt_node);
+ 	if (!pdev_temp) {
+ 		pr_info("failed to find pdev @ %s\n", __func__);
+ 		return -EINVAL;
+@@ -445,16 +446,19 @@
+ 	if (res) {
+ 		flt_xrg = ioremap(res->start, resource_size(res));
+ 	} else {
++		put_device(&pdev_temp->dev);
+ 		pr_info("%s can't get resource\n", __func__);
+ 		return -ENODEV;
+ 	}
+ 
+ 	if (!flt_xrg) {
++		put_device(&pdev_temp->dev);
+ 		pr_info("flt_xrg info failed\n");
+ 		return -EIO;
+ 	}
+ 	flt_xrg_size = resource_size(res);
+ 	FLT_LOGI("xrg %pa size %llu\n", &res->start, resource_size(res));
++	put_device(&pdev_temp->dev);
+ 	is_flt_io_enable = true;
+ 	return 0;
+ }
+diff --git a/scheduler/eas/group.c b/scheduler/eas/group.c
+--- a/scheduler/eas/group.c
++++ b/scheduler/eas/group.c
+@@ -513,7 +513,7 @@
+ 	if (ret)
+ 		pr_info("register wake_up_new_task hooks failed, returned %d\n", ret);
+ 
+-	register_trace_android_rvh_flush_task(
++	ret = register_trace_android_rvh_flush_task(
+ 		group_android_rvh_flush_task, NULL);
+ 	if (ret)
+ 		pr_info("register flush_task hooks failed, returned %d\n", ret);
+diff --git a/scheduler/eas/grp_awr.c b/scheduler/eas/grp_awr.c
+--- a/scheduler/eas/grp_awr.c
++++ b/scheduler/eas/grp_awr.c
+@@ -6,29 +6,42 @@
+ static int grp_awr_init_finished;
+ static int grp_awr_marg_ctrl;
+ static int grp_awr_marg;
+-static int **pcpu_pgrp_u;
+-static int **pger_pgrp_u;
+-static int **pcpu_pgrp_adpt_rto;
+-static int **pcpu_pgrp_tar_u;
+-static int **pcpu_pgrp_marg;
+-static int **pcpu_pgrp_act_rto_cap;
+-static int **userdefined_pcpu_pgrp_act_rto_cap;
+-static int *pgrp_hint;
+-static int *pcpu_o_u;
+-static int *pgrp_tar_act_rto_cap;
+-static int *pgrp_parallel_u;
+-static int *map_cpu_ger;
+-static int **pcpu_pgrp_wetin;
+-static int **pcpu_pgrp_tar_u_grp_m;
+-static int *pgrp_tar_u_m;
+-static int **grp_margin;
+-static int *cpu_tar_util;
+-static int *pcpu_grp_wetin_sum;
+-static int *cap_min;
+-static int *cap_max;
+-static int **converge_thr_cap;
+-static int **converge_thr_freq;
+-static int **margin_for_min_opp;
++static int pcpu_pgrp_u_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_u[FLT_NR_CPUS];
++static int pger_pgrp_u_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pger_pgrp_u[FLT_NR_CPUS];
++static int pcpu_pgrp_adpt_rto_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_adpt_rto[FLT_NR_CPUS];
++static int pcpu_pgrp_tar_u_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_tar_u[FLT_NR_CPUS];
++static int pcpu_pgrp_marg_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_marg[FLT_NR_CPUS];
++static int pcpu_pgrp_act_rto_cap_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_act_rto_cap[FLT_NR_CPUS];
++static int userdefined_pcpu_pgrp_act_rto_cap_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *userdefined_pcpu_pgrp_act_rto_cap[FLT_NR_CPUS];
++static int pgrp_hint[GROUP_ID_RECORD_MAX];
++static int pcpu_o_u[FLT_NR_CPUS];
++static int pgrp_tar_act_rto_cap[GROUP_ID_RECORD_MAX];
++static int pgrp_parallel_u[GROUP_ID_RECORD_MAX];
++static int map_cpu_ger[FLT_NR_CPUS];
++static int pcpu_pgrp_wetin_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_wetin[FLT_NR_CPUS];
++static int pcpu_pgrp_tar_u_grp_m_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *pcpu_pgrp_tar_u_grp_m[FLT_NR_CPUS];
++static int pgrp_tar_u_m[GROUP_ID_RECORD_MAX];
++static int grp_margin_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *grp_margin[FLT_NR_CPUS];
++static int cpu_tar_util[FLT_NR_CPUS];
++static int pcpu_grp_wetin_sum[FLT_NR_CPUS];
++static int cap_min[FLT_NR_CPUS];
++static int cap_max[FLT_NR_CPUS];
++static int converge_thr_cap_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *converge_thr_cap[FLT_NR_CPUS];
++static int converge_thr_freq_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *converge_thr_freq[FLT_NR_CPUS];
++static int margin_for_min_opp_data[FLT_NR_CPUS][GROUP_ID_RECORD_MAX];
++static int *margin_for_min_opp[FLT_NR_CPUS];
+ static DEFINE_MUTEX(ta_ctrl_mutex);
+ 
+ void (*grp_awr_update_group_util_hook)(int nr_cpus,
+@@ -46,6 +59,8 @@
+ 
+ void set_grp_awr_marg_ctrl(int val)
+ {
++	if (val >= 100 || val < -2000)
++		return;
+ 	grp_awr_marg_ctrl = val; /* 20 for 20% margin */
+ 	grp_awr_marg = ((SCHED_CAPACITY_SCALE * 100) / (100 - val));
+ }
+@@ -456,6 +471,9 @@
+ {
+ 	int cpu_idx;
+ 
++	if (grp_idx < 0 || grp_idx >= GROUP_ID_RECORD_MAX)
++		return;
++
+ 	if (grp_awr_init_finished == false)
+ 		return;
+ 	for_each_possible_cpu(cpu_idx) {
+@@ -473,61 +491,29 @@
+ 	unsigned int cpu_idx, grp_idx;
+ 
+ 	pr_info("group aware init\n");
+-	/* per cpu per group data*/
+-	pcpu_pgrp_u = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pger_pgrp_u = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_adpt_rto = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_tar_u = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_marg = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_act_rto_cap = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	userdefined_pcpu_pgrp_act_rto_cap = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_wetin = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	pcpu_pgrp_tar_u_grp_m = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	grp_margin = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	cpu_tar_util = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-	pcpu_grp_wetin_sum = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-	cap_min = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-	cap_max = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-	converge_thr_cap = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	converge_thr_freq = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-	margin_for_min_opp = kcalloc(FLT_NR_CPUS, sizeof(int *), GFP_KERNEL);
+-
+-	/* per cpu data*/
+-	pcpu_o_u = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-	map_cpu_ger = kcalloc(FLT_NR_CPUS, sizeof(int), GFP_KERNEL);
+-
+-	/* per group data*/
+-	pgrp_hint = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-	pgrp_tar_act_rto_cap = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-	pgrp_parallel_u = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-	pgrp_tar_u_m = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
++	/* Fixed-size scratch tables are needed for the lifetime of the
++	 * scheduler. Keep the row-pointer ABI expected by the vendor hooks.
++	 */
++	if (nr_cpu_ids > FLT_NR_CPUS)
++		return -EINVAL;
++	for (cpu_idx = 0; cpu_idx < FLT_NR_CPUS; cpu_idx++) {
++		pcpu_pgrp_u[cpu_idx] = pcpu_pgrp_u_data[cpu_idx];
++		pger_pgrp_u[cpu_idx] = pger_pgrp_u_data[cpu_idx];
++		pcpu_pgrp_adpt_rto[cpu_idx] = pcpu_pgrp_adpt_rto_data[cpu_idx];
++		pcpu_pgrp_tar_u[cpu_idx] = pcpu_pgrp_tar_u_data[cpu_idx];
++		pcpu_pgrp_marg[cpu_idx] = pcpu_pgrp_marg_data[cpu_idx];
++		pcpu_pgrp_act_rto_cap[cpu_idx] = pcpu_pgrp_act_rto_cap_data[cpu_idx];
++		userdefined_pcpu_pgrp_act_rto_cap[cpu_idx] = userdefined_pcpu_pgrp_act_rto_cap_data[cpu_idx];
++		grp_margin[cpu_idx] = grp_margin_data[cpu_idx];
++		margin_for_min_opp[cpu_idx] = margin_for_min_opp_data[cpu_idx];
++		converge_thr_cap[cpu_idx] = converge_thr_cap_data[cpu_idx];
++		converge_thr_freq[cpu_idx] = converge_thr_freq_data[cpu_idx];
++		pcpu_pgrp_wetin[cpu_idx] = pcpu_pgrp_wetin_data[cpu_idx];
++		pcpu_pgrp_tar_u_grp_m[cpu_idx] = pcpu_pgrp_tar_u_grp_m_data[cpu_idx];
+ 
+-	/* per cpu per group data*/
+-	for_each_possible_cpu(cpu_idx) {
+-		pcpu_pgrp_u[cpu_idx] = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pger_pgrp_u[cpu_idx] = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_adpt_rto[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_tar_u[cpu_idx] = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_marg[cpu_idx] = kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_act_rto_cap[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		userdefined_pcpu_pgrp_act_rto_cap[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
++		if (cpu_idx >= nr_cpu_ids || !cpu_possible(cpu_idx))
++			continue;
+ 		map_cpu_ger[cpu_idx] = topology_cluster_id(cpu_idx);
+-		grp_margin[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		margin_for_min_opp[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		converge_thr_cap[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		converge_thr_freq[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_wetin[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-		pcpu_pgrp_tar_u_grp_m[cpu_idx] =
+-			kcalloc(GROUP_ID_RECORD_MAX, sizeof(int), GFP_KERNEL);
+-
+ 		cap_max[cpu_idx] = pd_opp2cap(cpu_idx, 0, true, 0, NULL, true, DPT_CALL_GRP_AWR_INIT);
+ 		cap_min[cpu_idx] = pd_opp2cap(cpu_idx, INT_MAX, true, 0, NULL, true, DPT_CALL_GRP_AWR_INIT);
+ 		for (grp_idx = 0; grp_idx < GROUP_ID_RECORD_MAX; grp_idx++)
+diff --git a/scheduler/eas/rt.c b/scheduler/eas/rt.c
+--- a/scheduler/eas/rt.c
++++ b/scheduler/eas/rt.c
+@@ -684,7 +684,7 @@
+ 	struct perf_domain *pd;
+ 	int cpu, source_cpu, best_cpu;
+ 	int this_cpu = smp_processor_id();
+-	cpumask_t avail_lowest_mask;
++	cpumask_t avail_lowest_mask = CPU_MASK_NONE;
+ 	int target = -1, select_reason = -1;
+ 	struct rt_energy_aware_output rt_ea_output;
+ 
+@@ -801,12 +801,19 @@
+ 		goto out;
+ 	}
+ 
+-	metis_coldstart_rt_find_lowest_rq(p, &avail_lowest_mask, ret, lowest_cpu, NULL);
+-
+ 	/* Let find_lowest_rq not to choose dst_cpu */
+ 	*lowest_cpu = -1;
+ 	select_reason = LB_RT_FAIL;
+ out:
++	/* Let Metis amend the chosen CPU, including the failed selection. */
++	metis_coldstart_rt_find_lowest_rq(p, &avail_lowest_mask, ret, lowest_cpu, NULL);
++	if (*lowest_cpu == -1 && select_reason != LB_RT_FAIL) {
++		cpu = cpumask_any_and_distribute(&avail_lowest_mask, cpu_possible_mask);
++		if (cpu < nr_cpu_ids) {
++			*lowest_cpu = cpu;
++			select_reason = LB_RT_FAIL_FIRST;
++		}
++	}
+ 	irq_log_store();
+ 
+ 	if (trace_sched_find_lowest_rq_enabled())
+diff --git a/scheduler/eas/sched_main.c b/scheduler/eas/sched_main.c
+--- a/scheduler/eas/sched_main.c
++++ b/scheduler/eas/sched_main.c
+@@ -950,8 +950,9 @@
+ 	} else {
+ 		pr_info("chosen node not found in device tree\n");
+ 	}
+-	if (chip_id)
++	if (chip_id && len >= sizeof(*chip_id))
+ 		flt_set_chip_sw_ver(chip_id->sw_ver);
++	of_node_put(node);
+ }
+ 
+ static int platform_flt_probe(struct platform_device *pdev)
+@@ -1028,15 +1029,21 @@
+ 	init_updown_migration();
+ 	init_percore_l3_bw();
+ 	init_dsu_pwr_enable();
+-	metis_lb_cpu_halt_mask = (struct cpumask *)cpu_pause_mask;
+-	ret = init_sched_common_sysfs();
++	ret = init_share_buck();
+ 	if (ret)
+ 		return ret;
+-
+-	ret = init_share_buck();
++#if IS_ENABLED(CONFIG_MTK_EAS)
++	ret = init_sram_info();
++	if (ret)
++		return ret;
++#endif
++	ret = init_sched_common_sysfs();
+ 	if (ret)
+ 		return ret;
+ 
++	/* Only publish callbacks after the last fallible prerequisite. */
++	metis_lb_cpu_halt_mask = (struct cpumask *)cpu_pause_mask;
++
+ #if IS_ENABLED(CONFIG_MTK_SCHED_VIP_TASK)
+ 	vip_init();
+ #endif
+@@ -1082,10 +1089,6 @@
+ 
+ 	soft_affinity_init();
+ 
+-	ret = init_sram_info();
+-	if (ret)
+-		return ret;
+-
+ 	ret = register_trace_android_rvh_find_busiest_group(
+ 			mtk_find_busiest_group, NULL);
+ 	if (ret)
+@@ -1139,13 +1142,10 @@
+ 
+ 	pr_debug(TAG"Start to init eas_ioctl driver\n");
+ 	parent = proc_mkdir("easmgr", NULL);
+-	pe = proc_create("eas_ioctl", 0660, parent, &eas_Fops);
++	pe = parent ? proc_create("eas_ioctl", 0660, parent, &eas_Fops) : NULL;
+ 	if (!pe) {
+-		pr_debug(TAG"%s failed with %d\n",
+-				"Creating file node ",
+-				ret);
+-		ret = -ENOMEM;
+-		goto out_wq;
++		proc_remove(parent);
++		pr_err(TAG "could not create eas_ioctl\n");
+ 	}
+ 
+ #endif
+@@ -1209,8 +1209,10 @@
+ 	}
+ 	if (ret)
+ 		pr_info("register mtk_set_cpus_allowed_ptr hooks failed, returned %d\n", ret);
+-out_wq:
+-	return ret;
++	/* Restricted hooks are already live. Reclaiming the module now
++	 * would leave callbacks into freed text. Hook failures are logged.
++	 */
++	return 0;
+ 
+ }
+ 
+@@ -1237,7 +1239,7 @@
+ #else
+ module_init(mtk_scheduler_init);
+ #endif
+-module_exit(mtk_scheduler_exit);
++/* Restricted Android scheduler hooks cannot be detached. Keep resident. */
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("MediaTek scheduler");
+diff --git a/scheduler/eas/sched_sys_common.c b/scheduler/eas/sched_sys_common.c
+--- a/scheduler/eas/sched_sys_common.c
++++ b/scheduler/eas/sched_sys_common.c
+@@ -43,13 +43,15 @@
+ 	struct device *dev_root = bus_get_dev_root(&cpu_subsys);
+ 	int ret = 0;
+ 
+-	if (dev_root) {
++	if (!dev_root)
++		return -ENODEV;
++	{
+ 		kobj = kobject_create_and_add("sched_ctl", &dev_root->kobj);
++		put_device(dev_root);
+ 		if (!kobj) {
+ 			pr_info("sched_ctl folder create failed\n");
+ 			return -ENOMEM;
+ 		}
+-		put_device(dev_root);
+ 	}
+ 	ret = sysfs_create_group(kobj, &sched_ctl_attr_group);
+ 	if (ret)
+diff --git a/scheduler/eas/topology.c b/scheduler/eas/topology.c
+--- a/scheduler/eas/topology.c
++++ b/scheduler/eas/topology.c
+@@ -71,6 +71,12 @@
+ 	nr_gears = get_nr_gears();
+ 	freq_limit_max_notifier = kcalloc(nr_gears, sizeof(struct notifier_block), GFP_KERNEL);
+ 	freq_limit_min_notifier = kcalloc(nr_gears, sizeof(struct notifier_block), GFP_KERNEL);
++	if (!freq_limit_max_notifier || !freq_limit_min_notifier) {
++		kfree(freq_limit_max_notifier);
++		kfree(freq_limit_min_notifier);
++		freq_limit_max_notifier = freq_limit_min_notifier = NULL;
++		return;
++	}
+ 
+ 	for_each_possible_cpu(cpu) {
+ 		if (gear_idx >= nr_gears) {
+diff --git a/scheduler/eas/vip.c b/scheduler/eas/vip.c
+--- a/scheduler/eas/vip.c
++++ b/scheduler/eas/vip.c
+@@ -20,7 +20,7 @@
+ 
+ #define link_with_others(lh) (!list_empty(lh))
+ #define NUM_MAXIMUM_TGID 12
+-static int *tgid_vip_arr;
++static int tgid_vip_arr[NUM_MAXIMUM_TGID];
+ int tgid_vip_status;
+ 
+ DEFINE_PER_CPU(struct vip_rq, vip_rq);
+@@ -797,7 +797,9 @@
+ 
+ int show_tgid(int slot_id)
+ {
+-	return tgid_vip_arr[slot_id];
++	if (slot_id < 0 || slot_id >= NUM_MAXIMUM_TGID)
++		return -1;
++	return READ_ONCE(tgid_vip_arr[slot_id]);
+ }
+ EXPORT_SYMBOL_GPL(show_tgid);
+ 
+@@ -1471,7 +1473,6 @@
+ 	}
+ 
+ 	tgid_vip_status = 0;
+-	tgid_vip_arr = kcalloc(NUM_MAXIMUM_TGID, sizeof(int),  GFP_KERNEL);
+ 	for (slot_id = 0; slot_id < NUM_MAXIMUM_TGID; slot_id++)
+ 		tgid_vip_arr[slot_id] = -1;
+ 
+diff --git a/scheduler/sched_trace.h b/scheduler/sched_trace.h
+--- a/scheduler/sched_trace.h
++++ b/scheduler/sched_trace.h
+@@ -614,7 +614,7 @@
+ 		long gear_max_util, unsigned long pd_max_util, unsigned long sum_util,
+ 		long gear_volt, long pd_volt, long dsu_volt, long extern_volt),
+ 
+-	TP_ARGS(dst_cpu, gear_id, pd_mask, energy, shared_buck_mode, pd_max_util, gear_max_util,
++	TP_ARGS(dst_cpu, gear_id, pd_mask, energy, shared_buck_mode, gear_max_util, pd_max_util,
+ 			sum_util, gear_volt, pd_volt, dsu_volt, extern_volt),
+ 
+ 	TP_STRUCT__entry(
+diff --git a/system_heap/mtk_extend_system_heap.c b/system_heap/mtk_extend_system_heap.c
+--- a/system_heap/mtk_extend_system_heap.c
++++ b/system_heap/mtk_extend_system_heap.c
+@@ -472,6 +472,9 @@
+ 		return -EINVAL;
+ 	}
+ 
++	for (i = 0; i < TEMP_POOL_CONFIG_TYPE_MAX; i++)
++		if (val[i] < 0)
++			return -EINVAL;
+ 	for (i = 0; i < NUM_ORDERS; i++)
+ 		atomic_set(&reserve_extend_info.reserve_order[i], val[i]);
+ 
+@@ -656,8 +659,12 @@
+ 
+ 			pr_err("%s: page pool creation failed for the order %u pool!\n",
+ 			       __func__, orders[i]);
+-			for (j = 0; j < i; j++)
++			system_reserve_pools[i] = NULL;
++			for (j = 0; j < i; j++) {
+ 				mtk_dmabuf_page_pool_destroy(system_reserve_pools[j]);
++				system_reserve_pools[j] = NULL;
++			}
++			return;
+ 		} else {
+ 			pr_info("%s: order<%d> reserve page pool create success!\n",
+ 				__func__, orders[i]);
+diff --git a/system_heap/mtk_page_pool.c b/system_heap/mtk_page_pool.c
+--- a/system_heap/mtk_page_pool.c
++++ b/system_heap/mtk_page_pool.c
+@@ -200,18 +200,23 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_dmabuf_page_pool_get_size);
+ 
+-bool can_do_shrink(struct mtk_dmabuf_page_pool *pool, bool high)
++static unsigned long pool_reclaimable(struct mtk_dmabuf_page_pool *pool, bool high)
+ {
++	unsigned long pages = mtk_dmabuf_page_pool_total(pool, high);
++	unsigned long floor = 0;
++
+ 	if (!pool->reserve_pool && HIGH_MEM_DEVICE && reserve_pool_enable) {
+-		if (pool->order == 0) {
+-			if (mtk_dmabuf_page_pool_total(pool, high) <= ORDER_ZERO_PAGES)
+-				return false;
+-		} else if (pool->order == 4) {
+-			if (mtk_dmabuf_page_pool_total(pool, high) <= ORDER_FOUR_PAGES)
+-				return false;
+-		}
++		if (pool->order == 0)
++			floor = ORDER_ZERO_PAGES;
++		else if (pool->order == 4)
++			floor = ORDER_FOUR_PAGES;
+ 	}
+-	return true;
++	return pages > floor ? pages - floor : 0;
++}
++
++bool can_do_shrink(struct mtk_dmabuf_page_pool *pool, bool high)
++{
++	return pool_reclaimable(pool, high) > 0;
+ }
+ 
+ int mtk_dmabuf_page_pool_do_shrink(struct mtk_dmabuf_page_pool *pool, gfp_t gfp_mask,
+@@ -226,7 +231,7 @@
+ 		high = !!(gfp_mask & __GFP_HIGHMEM);
+ 
+ 	if (nr_to_scan == 0)
+-		return mtk_dmabuf_page_pool_total(pool, high);
++		return pool_reclaimable(pool, high);
+ 
+ 	while (freed < nr_to_scan && can_do_shrink(pool, high)) {
+ 		struct page *page;
+@@ -292,7 +297,7 @@
+ {
+ 	if (sc->nr_to_scan == 0)
+ 		return 0;
+-	return mtk_dmabuf_page_pool_shrink(sc->gfp_mask, sc->nr_to_scan);
++	return mtk_dmabuf_page_pool_shrink(sc->gfp_mask, min_t(unsigned long, INT_MAX, sc->nr_to_scan)) ?: SHRINK_STOP;
+ }
+ 
+ static struct shrinker mtk_pool_shrinker = {
+diff --git a/system_heap/mtk_system_heap.c b/system_heap/mtk_system_heap.c
+--- a/system_heap/mtk_system_heap.c
++++ b/system_heap/mtk_system_heap.c
+@@ -1539,9 +1539,10 @@
+ 		ret = -ENOMEM;
+ 		goto out_free_pools;
+ 	}
++	/* dma_heap_add publishes heap_priv and its page pools permanently. */
+ 	ret = set_heap_dev_dma(dma_heap_get_dev(heap));
+ 	if (ret)
+-		goto out_free_pools;
++		goto out;
+ 
+ 	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
+ 	/* Add uncached heap if need */
+@@ -1549,7 +1550,7 @@
+ 		name_uncache = kasprintf(GFP_KERNEL, "%s-uncached", name);
+ 		if (!name_uncache) {
+ 			ret = -ENOMEM;
+-			goto out_free_pools;
++			goto out;
+ 		}
+ 		heap_priv_uncache = kzalloc(sizeof(*heap_priv), GFP_KERNEL);
+ 		if (!heap_priv_uncache) {
+@@ -1573,7 +1574,7 @@
+ 
+ 		ret = set_heap_dev_dma(dma_heap_get_dev(heap));
+ 		if (ret)
+-			goto out_free_heap_2;
++			goto out;
+ 
+ 		pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
+ 	}
+@@ -1584,8 +1585,11 @@
+ 	kfree(heap_priv_uncache);
+ out_free_heap_1:
+ 	kfree(name_uncache);
++	goto out;
+ out_free_pools:
+-	dynamic_page_pools_free(heap_priv->page_pools, NUM_ORDERS);
++	/* A reserve worker and sysfs may already hold the system page pools. */
++	if (strcmp(name, "system") || !reserve_pool_enable)
++		dynamic_page_pools_free(heap_priv->page_pools, NUM_ORDERS);
+ out_free_heap:
+ 	kfree(heap_priv);
+ out:
+@@ -1694,8 +1698,8 @@
+ 
+ 	ret = platform_driver_register(&mtk_dma_heap_config_driver);
+ 	if (ret < 0) {
+-		pr_info("%s fail to register mtk_slc heap: %d\n", __func__, ret);
+-		return ret;
++		/* Published heap ops must remain resident if the optional SLC driver fails. */
++		pr_err("%s fail to register mtk_slc heap: %d\n", __func__, ret);
+ 	}
+ 
+ 	mtk_cache_pool_init();
+@@ -1724,8 +1728,8 @@
+ 	char *name = kstrndup(buf, DMA_BUF_NAME_LEN, GFP_KERNEL);
+ 	long ret = 0;
+ 
+-	if (IS_ERR(name))
+-		return PTR_ERR(name);
++	if (!name)
++		return -ENOMEM;
+ 
+ 	/* different with dma_buf.c, always enable setting name */
+ 	spin_lock(&dmabuf->name_lock);

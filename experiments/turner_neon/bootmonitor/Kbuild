@@ -1,0 +1,3 @@
+obj-m := bootmonitor.o
+bootmonitor-y := boot_monitor.o bm_netlink.o bm_device.o
+ccflags-y += -I$(src)

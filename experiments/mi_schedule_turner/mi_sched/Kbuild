@@ -1,0 +1,5 @@
+obj-m += mi_schedule.o
+mi_schedule-y := pkg_interface.o mi_sched.o
+ccflags-y += -I$(srctree) -I$(src)/../include -DCONFIG_MI_SCHED=1
+ccflags-y += -DCONFIG_MI_SCHED_3_CLUSTER=1
+ccflags-y += -DCONFIG_CFS_BANDWIDTH_MI=1

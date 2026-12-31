@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += xiaomi_touch_turner.o
+xiaomi_touch_turner-objs := \
+	xiaomi_touch_core.o \
+	xiaomi_touch_proc.o \
+	xiaomi_touch_operations.o \
+	xiaomi_touch_sys.o \
+	xiaomi_touch_mode.o \
+	xiaomi_touch_evdev.o \
+	xiaomi_touch_device.o
+
+ccflags-y += -I$(src) -I$(src)/include \
+	-DTOUCH_STYLUS_SUPPORT \
+	-DTOUCH_THP_SUPPORT \
+	-DTOUCH_IS_TDDI \
+	-DCONFIG_MIEV=1 \
+	-DBUILD_TIMESTAMP=\"2025-06-17T00:00:00Z\" \
+	-Werror

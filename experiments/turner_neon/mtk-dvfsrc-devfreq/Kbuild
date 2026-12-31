@@ -1,0 +1,2 @@
+obj-m := mtk-dvfsrc-devfreq.o
+ccflags-y += -I$(src)/include -DCONFIG_MTK_DVFSRC=1

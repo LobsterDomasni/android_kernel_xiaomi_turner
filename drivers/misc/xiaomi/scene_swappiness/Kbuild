@@ -1,0 +1,2 @@
+obj-m += mi_scene_swappiness.o
+mi_scene_swappiness-y := scene_swappiness.o

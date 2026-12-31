@@ -1,0 +1,5 @@
+# Phase 2 base boot.img-only test with stock system_dlkm_a & vendor_dlkm_a:
+# Disable GKI protected-symbol signature blocking while keeping CONFIG_MODULE_SIG=y
+# and # CONFIG_MODULE_SIG_FORCE is not set, so struct module / module_layout KMI CRC
+# stays 100% identical to stock GKI (sig_ok field remains in struct module).
+# CONFIG_MODULE_SIG_PROTECT is not set

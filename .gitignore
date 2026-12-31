@@ -1,0 +1,36 @@
+# Local toolchains, AOSP checkout, build outputs, and stock firmware artifacts
+aosp-gki/
+_tools/
+out/
+stock/
+*.img
+*.raw
+*.ko
+*.bin
+*.fw
+*.dtb
+*.dtbo
+*.deb
+*.gz
+*.lz4
+__pycache__/
+*.pyc
+.DS_Store
+_donors/
+
+# Local build and test outputs
+*.o
+*.a
+*.mod
+*.mod.c
+*.symvers
+*.order
+*.cmd
+*.log
+*.bak
+*.pem
+*.key
+*.p12
+.env
+.env.*
+.local/

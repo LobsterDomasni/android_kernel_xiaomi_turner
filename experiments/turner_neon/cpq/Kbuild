@@ -1,0 +1,2 @@
+obj-m := cpq.o
+ccflags-y += -I$(TURNER_ROOT)/aosp-gki/common/block

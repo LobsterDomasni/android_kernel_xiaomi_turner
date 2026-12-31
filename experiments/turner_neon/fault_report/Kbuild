@@ -1,0 +1,2 @@
+obj-m := fault_report.o
+ccflags-y += -I$(src) -DCONFIG_MIEV=1

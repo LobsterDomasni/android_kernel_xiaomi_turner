@@ -1,0 +1,47 @@
+--- a/ufs-mediatek.c
++++ b/ufs-mediatek.c
+@@ -961,0 +962,30 @@
++#include "mi_ufsctx.h"
++/* The stock MPBE entry point receives both UFS command callbacks. */
++extern void mpbe_ufs_transfer_trace(struct ufs_hba *, struct ufshcd_lrb *, bool);
++extern void __ufs_mtk_dbg_tp_register(struct tracepoint *, void *);
++extern void __ufs_mtk_dbg_tp_unregister(struct tracepoint *, void *);
++extern void (*vh_for_xiaomi_ufs_tracepoint_register)(
++	void (*fn)(struct tracepoint *, void *), void *);
++extern void (*vh_for_xiaomi_ufs_tracepoint_unregister)(
++	void (*fn)(struct tracepoint *, void *), void *);
++
++static void for_xiaomi_ufs_tracepoint_register(
++	void (*fn)(struct tracepoint *, void *), void *priv)
++{
++	unsigned int i;
++
++	for (i = 0; i < THIS_MODULE->num_tracepoints; ++i)
++		__ufs_mtk_dbg_tp_register(
++			tracepoint_ptr_deref(THIS_MODULE->tracepoints_ptrs + i), priv);
++}
++
++static void for_xiaomi_ufs_tracepoint_unregister(
++	void (*fn)(struct tracepoint *, void *), void *priv)
++{
++	unsigned int i;
++
++	for (i = 0; i < THIS_MODULE->num_tracepoints; ++i)
++		__ufs_mtk_dbg_tp_unregister(
++			tracepoint_ptr_deref(THIS_MODULE->tracepoints_ptrs + i), priv);
++}
++
+@@ -967,0 +998 @@
++	mpbe_ufs_transfer_trace(hba, lrbp, true);
+@@ -981,0 +1013 @@
++	mpbe_ufs_transfer_trace(hba, lrbp, false);
+@@ -1715,0 +1748,2 @@
++	vh_for_xiaomi_ufs_tracepoint_register = for_xiaomi_ufs_tracepoint_register;
++	vh_for_xiaomi_ufs_tracepoint_unregister = for_xiaomi_ufs_tracepoint_unregister;
+@@ -2764,0 +2799,2 @@
++	ufshcd_update_err_state(evt, val);
++	ufshcd_update_uic_error_cnt(evt, val);
+@@ -3348,0 +3385,3 @@
++	ufs_mtk_dbg_tp_unregister();
++	vh_for_xiaomi_ufs_tracepoint_register = NULL;
++	vh_for_xiaomi_ufs_tracepoint_unregister = NULL;

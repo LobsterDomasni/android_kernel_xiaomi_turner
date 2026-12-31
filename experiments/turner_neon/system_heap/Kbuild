@@ -1,0 +1,21 @@
+ccflags-y += -I$(src) \
+	-I$(TURNER_ROOT)/aosp-gki/common \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/iommu \
+	-I$(TURNER_ROOT)/drivers/iommu/arm/arm-smmu-v3 \
+	-I$(TURNER_ROOT)/include/soc/mediatek \
+	-include $(TURNER_ROOT)/include/dt-bindings/memory/mtk-smi-larb-port.h \
+	-include $(TURNER_ROOT)/include/dt-bindings/memory/mtk-memory-port.h \
+	-include $(TURNER_ROOT)/include/soc/mediatek/smi.h \
+	-I$(TURNER_ROOT)/aosp-gki/common/drivers/dma-buf/heaps \
+	-I$(TURNER_ROOT)/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat \
+	-Wno-macro-redefined -Wno-shift-count-overflow \
+	-DCONFIG_DEVICE_MODULES_DMABUF_HEAPS_SYSTEM=1 \
+	-DCONFIG_DEVICE_MODULES_DMABUF_HEAPS_DEFERRED_FREE=1 \
+	-DCONFIG_DEVICE_MODULES_DMABUF_HEAPS_PAGE_POOL=1 \
+	-DCONFIG_DEVICE_MODULES_MTK_SMI=1 \
+	-DCONFIG_DEVICE_MODULES_ARM_SMMU_V3=1
+
+obj-m += system_heap.o
+system_heap-y := mtk_system_heap.o mtk_page_pool.o mtk_cache_pool.o mtk_dmabuf_monitor.o mtk-deferred-free-helper.o mtk_extend_system_heap.o

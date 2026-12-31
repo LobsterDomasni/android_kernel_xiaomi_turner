@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src)/include \
+	-I$(src) \
+	-I$(TURNER_ROOT)/aosp-gki/common/kernel/sched \
+	-DCONFIG_MI_SCHED_3_CLUSTER=1 \
+	-Wno-unused-function -Wno-unused-variable
+
+obj-m := migt.o
+migt-objs := migt_core.o migt_sched.o frame_load.o game_link.o game_load.o

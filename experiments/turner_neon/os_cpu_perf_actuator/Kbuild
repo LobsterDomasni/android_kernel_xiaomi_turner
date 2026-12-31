@@ -1,0 +1,2 @@
+obj-m := os_cpu_perf_actuator.o
+os_cpu_perf_actuator-y := perf_actuator.o xr_fbt.o

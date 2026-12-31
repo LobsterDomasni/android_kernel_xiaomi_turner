@@ -1,0 +1,2 @@
+obj-m += lb.o
+lb-y := lb_package.o lb_main.o lb_collect.o lb_preread.o lb_clear.o lb_dbg.o lb_hot.o

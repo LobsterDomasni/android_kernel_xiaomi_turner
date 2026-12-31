@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src) \
+	-I$(src)/eas \
+	-I$(TURNER_ROOT)/aosp-gki/common/kernel \
+	-I$(TURNER_ROOT)/drivers/thermal/mediatek \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/include/upower \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/power_throttling \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/performance/powerhal_cpu_ctrl \
+	-I$(TURNER_ROOT)/drivers/misc/mediatek/cache-auditor/cpuqos_v3 \
+	-I$(TURNER_ROOT)/drivers/cpufreq \
+	-I$(TURNER_ROOT)/include \
+	-Wno-macro-redefined -Wno-unused-variable -Wno-unused-function -Wno-unused-label \
+	-DCONFIG_MAX_NR_CPUS=8 \
+	-DCONFIG_MTK_SCHEDULER=1 \
+	-DCONFIG_MTK_CPUFREQ_SUGOV_EXT=1 \
+	-DCONFIG_MTK_CORE_PAUSE=1 \
+	-DCONFIG_MTK_SCHED_BIG_TASK_ROTATE=1 \
+	-DCONFIG_MTK_SCHED_VIP_TASK=1 \
+	-DCONFIG_MTK_SCHED_FAST_LOAD_TRACKING=1 \
+	-DCONFIG_MTK_SCHED_GROUP_AWARE=1 \
+	-DCONFIG_MTK_SCHED_UPDOWN_MIGRATE=1 \
+	-DCONFIG_MTK_NEWIDLE_BALANCE=1 \
+	-DCONFIG_MTK_THERMAL_AWARE_SCHEDULING=1 \
+	-DCONFIG_MTK_LEAKAGE_AWARE_TEMP=1 \
+	-DCONFIG_MTK_OPP_CAP_INFO=1 \
+	-DCONFIG_MTK_OPP_MIN=1 \
+	-DCONFIG_NONLINEAR_FREQ_CTL=1 \
+	-DCONFIG_MTK_EAS=1 \
+	-DCONFIG_MTK_GEARLESS_SUPPORT=1 \
+	-DCONFIG_MTK_CPUQOS_V3=1 \
+	-DCONFIG_MTK_CPUQOS_EXT=1 \
+	-DCONFIG_MTK_TASK_TURBO=1 \
+	-DCONFIG_MTK_THERMAL_INTERFACE=1 \
+	-DCONFIG_MTK_FPSGO_V3=1
+
+obj-m += scheduler.o
+scheduler-objs := \
+	eas/sched_main.o \
+	eas/sched_sys_common.o \
+	eas/eas_plus.o \
+	eas/rt.o \
+	eas/topology.o \
+	eas/eas_adpf.o \
+	common.o \
+	fair.o \
+	eas/core_pause.o \
+	eas/rotate.o \
+	eas/vip.o \
+	eas/flt_init.o \
+	eas/flt_api.o \
+	eas/group.o \
+	eas/flt_utility_v2.o \
+	eas/flt_utility_v3.o \
+	eas/flt_utility_v4.o \
+	eas/flt_cal_build_utility.o

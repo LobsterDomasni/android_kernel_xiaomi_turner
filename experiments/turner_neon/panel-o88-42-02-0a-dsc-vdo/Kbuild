@@ -1,0 +1,41 @@
+ccflags-y += -I$(src)
+ccflags-y += -include $(src)/include/uapi/drm/mi_disp.h
+ccflags-y += -DCONFIG_MTK_SLBC=1 -DCONFIG_DEVICE_MODULES_MTK_SMI=1
+ccflags-y += -I$(src)/include/uapi
+ccflags-y += -I$(TURNER_ROOT)/include/uapi
+ccflags-y += -I$(TURNER_ROOT)/include
+ccflags-y += -I$(TURNER_ROOT)/drivers/gpu/drm/mediatek/mediatek_v2
+ccflags-y += -I$(TURNER_ROOT)/drivers/gpu/drm/mediatek/mediatek_v2/mi_disp
+ccflags-y += -I$(TURNER_ROOT)/drivers/gpu/drm/panel
+ccflags-y += -I$(TURNER_ROOT)/drivers/gpu/drm/mediatek/dpc
+ccflags-y += -I$(TURNER_ROOT)/drivers/devfreq
+ccflags-y += -I$(TURNER_ROOT)/drivers/dma-buf/heaps
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/mmdvfs
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/smi
+ccflags-y += -I$(TURNER_ROOT)/drivers/iommu
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/mtk-interconnect
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/cmdq/mailbox
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/slbc
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/mmp
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/tinysys_scmi
+ccflags-y += -I$(TURNER_ROOT)/drivers/iommu/arm/arm-smmu-v3
+ccflags-y += -I$(TURNER_ROOT)/drivers/media/platform/mtk-vcodec
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/sync
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/vcp/include
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/vcp/rv_v2
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/mme
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/include
+ccflags-y += -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat
+ccflags-y += -include $(TURNER_ROOT)/include/soc/mediatek/smi.h
+ccflags-y += -include $(TURNER_ROOT)/include/linux/soc/mediatek/mtk_sip_svc.h
+ccflags-y += -include $(TURNER_ROOT)/include/dt-bindings/memory/mtk-memory-port.h
+ccflags-y += -include $(TURNER_ROOT)/include/dt-bindings/memory/mtk-smi-larb-port.h
+ccflags-y += -Wno-macro-redefined
+ccflags-y += -DCONFIG_MTK_CMDQ_MBOX_EXT=1
+ccflags-y += -DCONFIG_MI_DISP=1
+ccflags-y += -DCONFIG_MI_DISP_LHBM=1
+ccflags-y += -DCONFIG_MI_DISP_VDO_AOD=1
+ccflags-y += -DCONFIG_MI_DISP_ESD_CHECK=1
+ccflags-y += -DCONFIG_MI_DISP_DFS_EVENT=1
+
+obj-m := panel-o88-42-02-0a-dsc-vdo.o

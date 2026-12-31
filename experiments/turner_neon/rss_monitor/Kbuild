@@ -1,0 +1,1 @@
+obj-m := rss_monitor.o

@@ -1,0 +1,5 @@
+ccflags-y += -I$(src) -I$(TURNER_ROOT)/drivers/misc/mediatek/blocktag -I$(TURNER_ROOT)/drivers/misc/mediatek/include -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat -I$(TURNER_ROOT)/drivers/ufs -I$(TURNER_ROOT)/aosp-gki/common/include -I$(TURNER_ROOT)/aosp-gki/common/include/scsi -I$(TURNER_ROOT)/aosp-gki/common/include/ufs -I$(TURNER_ROOT)/aosp-gki/common/drivers/mmc/core -I$(TURNER_ROOT)/aosp-gki/common/drivers/ufs/core -I$(TURNER_ROOT)/aosp-gki/common/fs/fuse
+ccflags-y += -DCONFIG_MTK_BLOCK_IO_TRACER=1 -DCONFIG_DEVICE_MODULES_SCSI_UFS_MEDIATEK=1 -DCONFIG_DEVICE_MODULES_MMC_MTK_PRO=0 -DCONFIG_MTK_FUSE_TRACER=0 -DCONFIG_MTK_AEE_IPANIC=1 -DCONFIG_MTK_AEE_FEATURE=1
+obj-m += mpbe.o
+mpbe-y := blocktag-mictx.o blocktag-core.o blocktag-earaio.o blocktag-ufs.o mpbe-host.o
+ccflags-y += -DCONFIG_MTK_BLOCK_IO_DEBUG_BUILD=1

@@ -1,0 +1,719 @@
+--- a/blocktag-core.c
++++ b/blocktag-core.c
+@@ -783 +783 @@
+-	if (IS_ERR(btag->dentry.droot))
++	if (IS_ERR_OR_NULL(btag->dentry.droot))
+@@ -786 +786 @@
+-	btag->dentry.dlog = proc_create("blockio", S_IFREG | 0444,
++	btag->dentry.dlog = proc_create("trace", S_IFREG | 0444,
+@@ -789 +789 @@
+-	if (IS_ERR(btag->dentry.dlog))
++	if (IS_ERR_OR_NULL(btag->dentry.dlog))
+@@ -791,0 +792 @@
++out:
+@@ -793 +793,0 @@
+-out:
+@@ -1055 +1055 @@
+-static void mpbe_uninstall_tracepoints(void)
++void mpbe_uninstall_tracepoints(void)
+@@ -1063,0 +1064 @@
++			interests[i].init = false;
+@@ -1066,3 +1067,5 @@
+-}
+-
+-static int mpbe_install_tracepoints(void)
++	tracepoint_synchronize_unregister();
++}
++EXPORT_SYMBOL_GPL(mpbe_uninstall_tracepoints);
++
++int mpbe_install_tracepoints(void)
+@@ -1084,3 +1087,4 @@
+-		tracepoint_probe_register(interests[i].tp,
+-					  interests[i].func,
+-					  NULL);
++		if (tracepoint_probe_register(interests[i].tp, interests[i].func, NULL)) {
++			mpbe_uninstall_tracepoints();
++			return -EINVAL;
++		}
+@@ -1091,0 +1096 @@
++EXPORT_SYMBOL_GPL(mpbe_install_tracepoints);
+@@ -1137,3 +1142,5 @@
+-	btag_proc_root = proc_mkdir("blocktag", NULL);
+-
+-	proc_entry = proc_create("blockio", S_IFREG | 0444, btag_proc_root,
++	btag_proc_root = proc_mkdir("mpbe", NULL);
++	if (!btag_proc_root)
++		return -ENOMEM;
++
++	proc_entry = proc_create("trace", S_IFREG | 0444, btag_proc_root,
+@@ -1164,0 +1172,2 @@
++	int ret;
++
+@@ -1169 +1178,7 @@
+-	mpbe_init_procfs();
++	if (!blockio_aee_buffer || !mpbe_pagelogger) {
++		ret = -ENOMEM;
++		goto free_core;
++	}
++	ret = mpbe_init_procfs();
++	if (ret)
++		goto free_core;
+@@ -1181 +1196,9 @@
+-	mpbe_install_tracepoints();
++	ret = mpbe_ufs_init();
++	if (ret)
++		goto free_core;
++	ret = mpbe_earaio_init();
++	if (ret)
++		goto free_ufs;
++	ret = mpbe_install_tracepoints();
++	if (ret)
++		goto free_events;
+@@ -1184,0 +1208,9 @@
++free_events:
++	mpbe_earaio_exit();
++free_ufs:
++	mpbe_ufs_exit();
++free_core:
++	proc_remove(btag_proc_root);
++	kfree(blockio_aee_buffer);
++	vfree(mpbe_pagelogger);
++	return ret;
+@@ -1192,0 +1225,3 @@
++	mpbe_uninstall_tracepoints();
++	mpbe_earaio_exit();
++	mpbe_ufs_exit();
+@@ -1194 +1228,0 @@
+-	mpbe_uninstall_tracepoints();
+--- a/blocktag-earaio.c
++++ b/blocktag-earaio.c
+@@ -12 +12 @@
+-#define pr_fmt(fmt) "[blocktag][earaio]" fmt
++#define pr_fmt(fmt) "[mpbe][earaio]" fmt
+@@ -17,0 +18 @@
++#include <linux/miscdevice.h>
+@@ -58,0 +60,87 @@
++
++/* Adapted from MiCode chenfeng-u-oss drivers/misc/mpbe/mpbe-earaio.c. */
++static const struct file_operations mpbe_event_fops = {
++	.owner = THIS_MODULE,
++};
++
++static struct miscdevice earaio_obj = {
++	.fops = &mpbe_event_fops,
++	.name = "iouevt",
++	.minor = MISC_DYNAMIC_MINOR,
++};
++static struct workqueue_struct *uevt_workq;
++static bool uevt_req, uevt_state, uevt_registered;
++
++static void mpbe_earaio_uevt_worker(struct work_struct *work)
++{
++	char event_string[16];
++	char *envp[] = { event_string, NULL };
++	unsigned long flags;
++	bool boost;
++	int ret;
++
++	for (;;) {
++		spin_lock_irqsave(&earaio_ctrl.lock, flags);
++		boost = uevt_req;
++		spin_unlock_irqrestore(&earaio_ctrl.lock, flags);
++		if (boost == uevt_state)
++			return;
++
++		snprintf(event_string, sizeof(event_string), "boost=%d", boost);
++		ret = kobject_uevent_env(&earaio_obj.this_device->kobj, KOBJ_CHANGE, envp);
++		if (ret) {
++			pr_err("%s: [MPBE] uevt: %s sent fail:%d", __func__, event_string, ret);
++			return;
++		}
++		uevt_state = boost;
++	}
++}
++static DECLARE_WORK(uevt_work, mpbe_earaio_uevt_worker);
++
++/* Caller holds earaio_ctrl.lock. Only the worker touches uevt_state. */
++static void mpbe_earaio_send_uevt(bool boost)
++{
++	uevt_req = boost;
++	if (uevt_registered)
++		queue_work(uevt_workq, &uevt_work);
++}
++
++int mpbe_earaio_init(void)
++{
++	unsigned long flags;
++	int ret;
++
++	uevt_workq = alloc_ordered_workqueue("mpbe_uevent", WQ_MEM_RECLAIM);
++	if (!uevt_workq)
++		return -ENOMEM;
++	ret = misc_register(&earaio_obj);
++	if (ret)
++		goto fail;
++	ret = kobject_uevent(&earaio_obj.this_device->kobj, KOBJ_ADD);
++	if (ret) {
++		misc_deregister(&earaio_obj);
++		goto fail;
++	}
++	spin_lock_irqsave(&earaio_ctrl.lock, flags);
++	uevt_registered = true;
++	if (uevt_req)
++		queue_work(uevt_workq, &uevt_work);
++	spin_unlock_irqrestore(&earaio_ctrl.lock, flags);
++	return 0;
++fail:
++	destroy_workqueue(uevt_workq);
++	return ret;
++}
++
++void mpbe_earaio_exit(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&earaio_ctrl.lock, flags);
++	uevt_registered = false;
++	spin_unlock_irqrestore(&earaio_ctrl.lock, flags);
++	destroy_workqueue(uevt_workq);
++	misc_deregister(&earaio_obj);
++}
++
++
+@@ -153,2 +241 @@
+-	earaio_ctrl.pwd_top_pages[BTAG_IO_READ] = 0;
+-	earaio_ctrl.pwd_top_pages[BTAG_IO_WRITE] = 0;
++	memset(earaio_ctrl.pwd_top_pages, 0, sizeof(earaio_ctrl.pwd_top_pages));
+@@ -172 +259 @@
+-	struct mpbe_mictx_iostat_struct iostat = {0};
++	struct mpbe_mictx_iostat iostat = {0};
+@@ -190,2 +277,2 @@
+-	data->io_reqc_r = iostat.reqcnt_r;
+-	data->io_reqc_w = iostat.reqcnt_w;
++	data->io_reqc_r = iostat.reqcnt_sr + iostat.reqcnt_rr;
++	data->io_reqc_w = iostat.reqcnt_sw + iostat.reqcnt_rw;
+@@ -231,3 +318,3 @@
+-		if (earaio_ctrl.msg_open_cnt &&
+-			!earaio_ctrl.earaio_boost_state) {
+-			mpbe_earaio_boost_fill(ACCEL_NORMAL);
++		if (!earaio_ctrl.earaio_boost_state) {
++			if (earaio_ctrl.msg_open_cnt)
++				mpbe_earaio_boost_fill(ACCEL_NORMAL);
+@@ -254,0 +342 @@
++	mpbe_earaio_send_uevt(earaio_ctrl.boosted);
+@@ -435 +523 @@
+-static int mpbe_earaio_init(struct proc_dir_entry *parent)
++static int mpbe_eara_ioctl_init(struct proc_dir_entry *parent)
+@@ -440 +528 @@
+-	proc_entry = proc_create("eara_io",
++	proc_entry = proc_create("iouevt",
+@@ -443,2 +531,2 @@
+-	if (IS_ERR(proc_entry)) {
+-		ret = PTR_ERR(proc_entry);
++	if (IS_ERR_OR_NULL(proc_entry)) {
++		ret = proc_entry ? PTR_ERR(proc_entry) : -ENOMEM;
+@@ -448 +536 @@
+-	proc_entry = proc_create("eara_io_boost", 0440, parent,
++	proc_entry = proc_create("ioboost", 0440, parent,
+@@ -450 +538 @@
+-	if (IS_ERR(proc_entry)) {
++	if (IS_ERR_OR_NULL(proc_entry)) {
+@@ -592,0 +681,2 @@
++	if (early_notification)
++		mpbe_earaio_send_uevt(earaio_ctrl.boosted);
+@@ -634 +724 @@
+-	if (mpbe_earaio_init(btag_proc_root) < 0)
++	if (mpbe_eara_ioctl_init(btag_proc_root) < 0)
+@@ -637 +727 @@
+-		proc_create("earaio_ctrl", S_IFREG | 0444, btag_proc_root,
++		proc_create("ctrl", S_IFREG | 0444, btag_proc_root,
+@@ -644,0 +735,5 @@
++
++bool mpbe_earaio_enabled(void)
++{
++	return READ_ONCE(earaio_ctrl.enabled);
++}
+--- a/blocktag-internal.h
++++ b/blocktag-internal.h
+@@ -70,0 +71,2 @@
++	BTAG_IO_RND_READ,
++	BTAG_IO_RND_WRITE,
+@@ -334,0 +337,4 @@
++
++bool mpbe_earaio_enabled(void);
++int mpbe_earaio_init(void);
++void mpbe_earaio_exit(void);
+--- a/blocktag-mictx.c
++++ b/blocktag-mictx.c
+@@ -50,4 +50,2 @@
+-		q->rq_size[BTAG_IO_READ] = 0;
+-		q->rq_size[BTAG_IO_WRITE] = 0;
+-		q->rq_cnt[BTAG_IO_READ] = 0;
+-		q->rq_cnt[BTAG_IO_WRITE] = 0;
++		memset(q->rq_size, 0, sizeof(q->rq_size));
++		memset(q->rq_cnt, 0, sizeof(q->rq_cnt));
+@@ -111 +109 @@
+-	if (!btag || tid >= BTAG_MAX_TAG || io_type == BTAG_IO_UNKNOWN)
++	if (!btag || tid >= BTAG_MAX_TAG || (unsigned int)io_type >= BTAG_IO_TYPE_NR)
+@@ -225 +223 @@
+-				    struct mpbe_mictx_iostat_struct *iostat)
++				    struct mpbe_mictx_iostat *iostat)
+@@ -244,2 +241,0 @@
+-	iostat->wl = (__u16)(100 - div64_u64(idle_total * 100,
+-					     cur_time - window_begin));
+@@ -246,0 +243,2 @@
++	iostat->wl = iostat->duration ?
++		100 - div64_u64(idle_total * 100, iostat->duration) : 0;
+@@ -267 +265 @@
+-				 struct mpbe_mictx_iostat_struct *iostat)
++				 struct mpbe_mictx_iostat *iostat)
+@@ -291,4 +289,8 @@
+-		iostat->reqsize_r += tmp.rq_size[BTAG_IO_READ];
+-		iostat->reqsize_w += tmp.rq_size[BTAG_IO_WRITE];
+-		iostat->reqcnt_r += tmp.rq_cnt[BTAG_IO_READ];
+-		iostat->reqcnt_w += tmp.rq_cnt[BTAG_IO_WRITE];
++		iostat->reqsz_sr += tmp.rq_size[BTAG_IO_READ];
++		iostat->reqsz_rr += tmp.rq_size[BTAG_IO_RND_READ];
++		iostat->reqsz_sw += tmp.rq_size[BTAG_IO_WRITE];
++		iostat->reqsz_rw += tmp.rq_size[BTAG_IO_RND_WRITE];
++		iostat->reqcnt_sr += tmp.rq_cnt[BTAG_IO_READ];
++		iostat->reqcnt_rr += tmp.rq_cnt[BTAG_IO_RND_READ];
++		iostat->reqcnt_sw += tmp.rq_cnt[BTAG_IO_WRITE];
++		iostat->reqcnt_rw += tmp.rq_cnt[BTAG_IO_RND_WRITE];
+@@ -300,4 +302,4 @@
+-		tp_size[BTAG_IO_READ] += tmp.tp_size[BTAG_IO_READ];
+-		tp_size[BTAG_IO_WRITE] += tmp.tp_size[BTAG_IO_WRITE];
+-		tp_time[BTAG_IO_READ] += tmp.tp_time[BTAG_IO_READ];
+-		tp_time[BTAG_IO_WRITE] += tmp.tp_time[BTAG_IO_WRITE];
++		for (io_type = BTAG_IO_READ; io_type <= BTAG_IO_RND_WRITE; io_type++) {
++			tp_size[io_type] += tmp.tp_size[io_type];
++			tp_time[io_type] += tmp.tp_time[io_type];
++		}
+@@ -307 +309,2 @@
+-	tot_len = iostat->reqsize_r + iostat->reqsize_w;
++	tot_len = iostat->reqsz_sr + iostat->reqsz_sw +
++		iostat->reqsz_rr + iostat->reqsz_rw;
+@@ -313,11 +316,13 @@
+-	/* throughput (per-request) */
+-	iostat->tp_req_r = calculate_throughput(tp_size[BTAG_IO_READ],
+-						tp_time[BTAG_IO_READ]);
+-	iostat->tp_req_w = calculate_throughput(tp_size[BTAG_IO_WRITE],
+-						tp_time[BTAG_IO_WRITE]);
+-
+-	/* throughput (overlapped, not 100% precise) */
+-	iostat->tp_all_r = calculate_throughput(tp_size[BTAG_IO_READ],
+-						iostat->duration);
+-	iostat->tp_all_w = calculate_throughput(tp_size[BTAG_IO_WRITE],
+-						iostat->duration);
++	/* Round each class separately, as in Turner Global17. */
++	iostat->tp_req_r =
++		calculate_throughput(tp_size[BTAG_IO_READ], tp_time[BTAG_IO_READ]) +
++		calculate_throughput(tp_size[BTAG_IO_RND_READ], tp_time[BTAG_IO_RND_READ]);
++	iostat->tp_req_w =
++		calculate_throughput(tp_size[BTAG_IO_WRITE], tp_time[BTAG_IO_WRITE]) +
++		calculate_throughput(tp_size[BTAG_IO_RND_WRITE], tp_time[BTAG_IO_RND_WRITE]);
++	iostat->tp_all_r =
++		calculate_throughput(tp_size[BTAG_IO_READ], iostat->duration) +
++		calculate_throughput(tp_size[BTAG_IO_RND_READ], iostat->duration);
++	iostat->tp_all_w =
++		calculate_throughput(tp_size[BTAG_IO_WRITE], iostat->duration) +
++		calculate_throughput(tp_size[BTAG_IO_RND_WRITE], iostat->duration);
+@@ -342 +347 @@
+-				  struct mpbe_mictx_iostat_struct *iostat)
++				  struct mpbe_mictx_iostat *iostat)
+@@ -357 +362,2 @@
+-	iostat->q_depth = (__u16)div64_u64(latency, iostat->duration);
++	iostat->q_depth = iostat->duration ?
++		(__u16)div64_u64(latency, iostat->duration) : 0;
+@@ -362 +368 @@
+-			    struct mpbe_mictx_iostat_struct *iostat)
++			    struct mpbe_mictx_iostat *iostat)
+@@ -381 +387 @@
+-	memset(iostat, 0, sizeof(struct mpbe_mictx_iostat_struct));
++	memset(iostat, 0, sizeof(struct mpbe_mictx_iostat));
+@@ -444 +450 @@
+-		struct mpbe_mictx_iostat_struct iostat;
++		struct mpbe_mictx_iostat iostat;
+--- a/blocktag-trace.h
++++ b/blocktag-trace.h
+@@ -63 +63 @@
+-	TP_PROTO(const char *name, struct mpbe_mictx_iostat_struct *iostat),
++	TP_PROTO(const char *name, struct mpbe_mictx_iostat *iostat),
+@@ -74,4 +74,8 @@
+-		__field(__u32, reqsize_r)
+-		__field(__u32, reqsize_w)
+-		__field(__u32, reqcnt_r)
+-		__field(__u32, reqcnt_w)
++		__field(__u32, reqsz_sr)
++		__field(__u32, reqsz_sw)
++		__field(__u32, reqcnt_sr)
++		__field(__u32, reqcnt_sw)
++		__field(__u32, reqsz_rr)
++		__field(__u32, reqsz_rw)
++		__field(__u32, reqcnt_rr)
++		__field(__u32, reqcnt_rw)
+@@ -90,4 +94,8 @@
+-		__entry->reqsize_r = iostat->reqsize_r;
+-		__entry->reqsize_w = iostat->reqsize_w;
+-		__entry->reqcnt_r  = iostat->reqcnt_r;
+-		__entry->reqcnt_w  = iostat->reqcnt_w;
++		__entry->reqsz_sr = iostat->reqsz_sr;
++		__entry->reqsz_sw = iostat->reqsz_sw;
++		__entry->reqcnt_sr  = iostat->reqcnt_sr;
++		__entry->reqcnt_sw  = iostat->reqcnt_sw;
++		__entry->reqsz_rr = iostat->reqsz_rr;
++		__entry->reqsz_rw = iostat->reqsz_rw;
++		__entry->reqcnt_rr  = iostat->reqcnt_rr;
++		__entry->reqcnt_rw  = iostat->reqcnt_rw;
+@@ -99 +107 @@
+-	TP_printk("[%s] dur=%llu wl=%u top=%u qd=%u req_size=%u,%u req_cnt=%u,%u tp_req=%u,%u tp_all=%u,%u",
++	TP_printk("[%s] dur=%llu wl=%u top=%u qd=%u req_seq_size=%u,%u req_seq_cnt=%u,%u req_rnd_size=%u,%u req_rnd_cnt=%u,%u tp_req=%u,%u tp_all=%u,%u",
+@@ -102,2 +110,4 @@
+-		__entry->reqsize_r, __entry->reqsize_w,
+-		__entry->reqcnt_r, __entry->reqcnt_w,
++		__entry->reqsz_sr, __entry->reqsz_sw,
++		__entry->reqcnt_sr, __entry->reqcnt_sw,
++		__entry->reqsz_rr, __entry->reqsz_rw,
++		__entry->reqcnt_rr, __entry->reqcnt_rw,
+--- a/blocktag-ufs.c
++++ b/blocktag-ufs.c
+@@ -35 +35 @@
+-static inline __u16 chbe16_to_u16(const char *str)
++static inline __u16 chbe16_to_u16(const unsigned char *str)
+@@ -44 +44 @@
+-static inline __u32 chbe32_to_u32(const char *str)
++static inline __u32 chbe32_to_u32(const unsigned char *str)
+@@ -57,3 +57,37 @@
+-static enum mpbe_io_type cmd_to_io_type(__u16 cmd)
+-{
+-	switch (cmd) {
++static __u32 scsi_cmnd_len(struct scsi_cmnd *cmd)
++{
++	__u32 len;
++
++	switch (scsi_cmnd_cmd(cmd)) {
++	case READ_6:
++	case WRITE_6:
++		len = cmd->cmnd[4];
++		break;
++
++	case READ_10:
++	case WRITE_10:
++		len = chbe16_to_u16(&cmd->cmnd[7]);
++		break;
++
++	case READ_16:
++	case WRITE_16:
++		len = chbe32_to_u32(&cmd->cmnd[10]);
++		break;
++
++#if IS_ENABLED(CONFIG_SCSI_UFS_HPB)
++	case UFSHPB_READ:
++		len = cmd->cmnd[14];
++		break;
++#endif
++
++	default:
++		return 0;
++	}
++	return len << UFS_LOGBLK_SHIFT;
++}
++
++static enum mpbe_io_type cmd_to_io_type(struct scsi_cmnd *cmd)
++{
++	__u32 len = scsi_cmnd_len(cmd);
++
++	switch (scsi_cmnd_cmd(cmd)) {
+@@ -66 +100,2 @@
+-		return BTAG_IO_READ;
++		return len == (1U << UFS_LOGBLK_SHIFT) ?
++			BTAG_IO_RND_READ : BTAG_IO_READ;
+@@ -71 +106,2 @@
+-		return BTAG_IO_WRITE;
++		return len == (1U << UFS_LOGBLK_SHIFT) ?
++			BTAG_IO_RND_WRITE : BTAG_IO_WRITE;
+@@ -76,32 +111,0 @@
+-}
+-
+-static __u32 scsi_cmnd_len(struct scsi_cmnd *cmd)
+-{
+-	__u32 len;
+-
+-	switch (scsi_cmnd_cmd(cmd)) {
+-	case READ_6:
+-	case WRITE_6:
+-		len = cmd->cmnd[4];
+-		break;
+-
+-	case READ_10:
+-	case WRITE_10:
+-		len = chbe16_to_u16(&cmd->cmnd[7]);
+-		break;
+-
+-	case READ_16:
+-	case WRITE_16:
+-		len = chbe32_to_u32(&cmd->cmnd[10]);
+-		break;
+-
+-#if IS_ENABLED(CONFIG_SCSI_UFS_HPB)
+-	case UFSHPB_READ:
+-		len = cmd->cmnd[14];
+-		break;
+-#endif
+-
+-	default:
+-		return 0;
+-	}
+-	return len << UFS_LOGBLK_SHIFT;
+@@ -155 +159 @@
+-	io_type = cmd_to_io_type(scsi_cmnd_cmd(cmd));
++	io_type = cmd_to_io_type(cmd);
+@@ -199 +203,4 @@
+-void mpbe_ufs_send_command(struct mpbe *btag, __u16 tid, __u16 qid,
++static DEFINE_MUTEX(ufs_mpbe_lock);
++static struct mpbe __rcu *ufs_mpbe;
++
++void mpbe_ufs_send_command(__u16 tid, __u16 qid,
+@@ -201,0 +209 @@
++	struct mpbe *btag;
+@@ -209,0 +218,2 @@
++	rcu_read_lock();
++	btag = rcu_dereference(ufs_mpbe);
+@@ -211 +221 @@
+-		return;
++		goto out;
+@@ -217 +227 @@
+-		return;
++		goto out;
+@@ -224 +233,0 @@
+-	rcu_read_lock();
+@@ -230 +239 @@
+-		goto rcu_unlock;
++		goto trace_done;
+@@ -247,2 +256 @@
+-rcu_unlock:
+-	rcu_read_unlock();
++trace_done:
+@@ -255 +263 @@
+-				    cmd_to_io_type(scsi_cmnd_cmd(cmd)),
++				    cmd_to_io_type(cmd),
+@@ -259,0 +268,2 @@
++out:
++	rcu_read_unlock();
+@@ -263,3 +273,3 @@
+-void mpbe_ufs_transfer_req_compl(struct mpbe *btag, __u16 tid,
+-				     __u16 qid)
+-{
++void mpbe_ufs_transfer_req_compl(__u16 tid, __u16 qid, struct scsi_cmnd *cmd)
++{
++	struct mpbe *btag;
+@@ -273,0 +284,2 @@
++	rcu_read_lock();
++	btag = rcu_dereference(ufs_mpbe);
+@@ -275 +287 @@
+-		return;
++		goto out;
+@@ -281 +293 @@
+-		return;
++		goto out;
+@@ -286 +297,0 @@
+-	rcu_read_lock();
+@@ -291 +302 @@
+-		goto rcu_unlock;
++		goto trace_done;
+@@ -294 +305 @@
+-	io_type = cmd_to_io_type(tag->cmd);
++	io_type = cmd ? cmd_to_io_type(cmd) : BTAG_IO_UNKNOWN;
+@@ -323,2 +334 @@
+-rcu_unlock:
+-	rcu_read_unlock();
++trace_done:
+@@ -332,0 +343,2 @@
++out:
++	rcu_read_unlock();
+@@ -536,2 +548 @@
+-struct mpbe *mpbe_ufs_init(struct ufs_mtk_host *host,
+-				       __u32 nr_queue, __u32 tag_per_queue)
++static int mpbe_ufs_init_locked(void)
+@@ -540,16 +551,6 @@
+-	__u32 nr_tag = tag_per_queue * nr_queue;
+-
+-	if (!host)
+-		return ERR_PTR(-EINVAL);
+-
+-	if (host->qos_allowed)
+-		btag_ufs_vops.earaio_enabled = true;
+-
+-	if (host->boot_device)
+-		btag_ufs_vops.boot_device = true;
+-
+-	if (tag_per_queue > BTAG_UFS_MAX_TAG_PER_QUEUE ||
+-	    nr_queue > BTAG_UFS_MAX_QUEUE ||
+-	    nr_tag > BTAG_UFS_MAX_TAG || nr_tag > BTAG_MAX_TAG)
+-		return ERR_PTR(-EINVAL);
+-
++	u32 nr_queue = BTAG_UFS_MAX_QUEUE;
++	u32 tag_per_queue = BTAG_UFS_MAX_TAG_PER_QUEUE;
++	u32 nr_tag = nr_queue * tag_per_queue;
++
++	btag_ufs_vops.earaio_enabled = true;
++	btag_ufs_vops.boot_device = true;
+@@ -563 +564 @@
+-		return btag;
++		return btag ? PTR_ERR(btag) : -ENOMEM;
+@@ -572,0 +574,4 @@
++	if (!btag->wq) {
++		mpbe_free(btag);
++		return -ENOMEM;
++	}
+@@ -575 +580,12 @@
+-	return btag;
++	rcu_assign_pointer(ufs_mpbe, btag);
++	return 0;
++}
++
++int mpbe_ufs_init(void)
++{
++	int ret;
++
++	mutex_lock(&ufs_mpbe_lock);
++	ret = mpbe_ufs_init_locked();
++	mutex_unlock(&ufs_mpbe_lock);
++	return ret;
+@@ -579,3 +595,10 @@
+-void mpbe_ufs_exit(struct mpbe *btag)
+-{
+-	if (btag)
++int mpbe_ufs_exit(void)
++{
++	struct mpbe *btag;
++
++	mutex_lock(&ufs_mpbe_lock);
++	btag = rcu_replace_pointer(ufs_mpbe, NULL, lockdep_is_held(&ufs_mpbe_lock));
++	if (btag) {
++		/* Finish submission and completion callbacks before draining work. */
++		synchronize_rcu();
++		destroy_workqueue(btag->wq);
+@@ -582,0 +606,3 @@
++	}
++	mutex_unlock(&ufs_mpbe_lock);
++	return 0;
+@@ -585,6 +610,0 @@
+-
+-MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("Mediatek UFS Block IO Tracer");
+-MODULE_AUTHOR("Perry Hsu <perry.hsu@mediatek.com>");
+-MODULE_AUTHOR("Stanley Chu <stanley chu@mediatek.com>");
+-
+--- a/mpbe-host.c
++++ b/mpbe-host.c
+@@ -14 +14,2 @@
+-#include <mt-plat/mtk_blocktag.h>
++#include "mtk_blocktag.h"
++#include "blocktag-internal.h"
+@@ -45 +46 @@
+-void ufs_mtk_btag_send_command(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
++void mpbe_send_command(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
+@@ -47 +47,0 @@
+-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+@@ -52,2 +52 @@
+-	if (!host->btag || atomic_read(&host->skip_btag) ||
+-	    !ufs_mtk_is_data_cmd(cmd))
++	if (!cmd || !ufs_mtk_is_data_cmd(cmd))
+@@ -60 +59 @@
+-	mtk_btag_ufs_send_command(host->btag, lrbp->task_tag, qid, cmd);
++	mpbe_ufs_send_command(lrbp->task_tag, qid, cmd);
+@@ -62 +61 @@
+-EXPORT_SYMBOL_GPL(ufs_mtk_btag_send_command);
++EXPORT_SYMBOL_GPL(mpbe_send_command);
+@@ -64 +63 @@
+-void ufs_mtk_btag_compl_command(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
++void mpbe_compl_command(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
+@@ -66 +64,0 @@
+-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+@@ -71,2 +69 @@
+-	if (!host->btag || atomic_read(&host->skip_btag) ||
+-	    !ufs_mtk_is_data_cmd(cmd))
++	if (!cmd || !ufs_mtk_is_data_cmd(cmd))
+@@ -79 +76 @@
+-	mtk_btag_ufs_transfer_req_compl(host->btag, lrbp->task_tag, qid);
++	mpbe_ufs_transfer_req_compl(lrbp->task_tag, qid, cmd);
+@@ -81 +78 @@
+-EXPORT_SYMBOL_GPL(ufs_mtk_btag_compl_command);
++EXPORT_SYMBOL_GPL(mpbe_compl_command);
+@@ -83 +80,2 @@
+-void ufs_mtk_btag_init(struct ufs_hba *hba)
++
++void mpbe_ufs_transfer_trace(struct ufs_hba *hba, struct ufshcd_lrb *lrbp, bool is_send)
+@@ -85,7 +83 @@
+-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+-	struct mtk_blocktag *btag;
+-	u32 nr_queues = hba->nr_hw_queues ? hba->nr_hw_queues : 1;
+-	u32 nutrs = hba->nutrs ? hba->nutrs : 32;
+-
+-	if (host->btag) {
+-		dev_notice(hba->dev, "ufs btag already exists\n");
++	if (!mpbe_earaio_enabled() || !hba || !lrbp)
+@@ -93,10 +85,4 @@
+-	}
+-
+-	btag = mtk_btag_ufs_init(host, nr_queues, nutrs);
+-	if (IS_ERR_OR_NULL(btag)) {
+-		dev_notice(hba->dev, "btag host init failed, %ld\n",
+-			   PTR_ERR(btag));
+-		return;
+-	}
+-
+-	host->btag = btag;
++	if (is_send)
++		mpbe_send_command(hba, lrbp);
++	else
++		mpbe_compl_command(hba, lrbp);
+@@ -104,13 +90 @@
+-EXPORT_SYMBOL_GPL(ufs_mtk_btag_init);
+-
+-void ufs_mtk_btag_exit(struct ufs_hba *hba)
+-{
+-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+-
+-	if (host->btag) {
+-		mtk_btag_ufs_exit(host->btag);
+-		host->btag = NULL;
+-	}
+-}
+-EXPORT_SYMBOL_GPL(ufs_mtk_btag_exit);
+-
++EXPORT_SYMBOL_GPL(mpbe_ufs_transfer_trace);
+--- a/mtk_blocktag.h
++++ b/mtk_blocktag.h
+@@ -42 +42 @@
+-struct mpbe_mictx_iostat_struct {
++struct mpbe_mictx_iostat {
+@@ -48,4 +48,8 @@
+-	__u32 reqsize_r; /* request size : read  (Bytes) */
+-	__u32 reqsize_w; /* request size : write (Bytes) */
+-	__u32 reqcnt_r;  /* request count: read */
+-	__u32 reqcnt_w;  /* request count: write */
++	__u32 reqsz_sr;
++	__u32 reqsz_sw;
++	__u32 reqsz_rr;
++	__u32 reqsz_rw;
++	__u32 reqcnt_sr;
++	__u32 reqcnt_sw;
++	__u32 reqcnt_rr;
++	__u32 reqcnt_rw;
+@@ -59 +63 @@
+-	struct mpbe_mictx_iostat_struct *iostat);
++	struct mpbe_mictx_iostat *iostat);
+@@ -63,4 +67,3 @@
+-struct mpbe *mpbe_ufs_init(struct ufs_mtk_host *host,
+-				       __u32 nr_queue, __u32 tag_per_queue);
+-void mpbe_ufs_exit(struct mpbe *btag);
+-void mpbe_ufs_send_command(struct mpbe *btag, __u16 tid, __u16 qid,
++int mpbe_ufs_init(void);
++int mpbe_ufs_exit(void);
++void mpbe_ufs_send_command(__u16 tid, __u16 qid,
+@@ -68,2 +71 @@
+-void mpbe_ufs_transfer_req_compl(struct mpbe *btag, __u16 tid,
+-				     __u16 qid);
++void mpbe_ufs_transfer_req_compl(__u16 tid, __u16 qid, struct scsi_cmnd *cmd);

@@ -1,0 +1,3 @@
+ccflags-y += -I$(src) -I$(TURNER_ROOT)/drivers/misc/mediatek/connectivity/power_throttling -I$(TURNER_ROOT)/include -I$(TURNER_ROOT)/include/soc/mediatek -I$(TURNER_ROOT)/include/linux/soc/mediatek -I$(TURNER_ROOT)/drivers/misc/mediatek/include -I$(TURNER_ROOT)/drivers/misc/mediatek/include/mt-plat -Wno-error -Wno-macro-redefined -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable -Wno-unused-label -Wno-format -Wno-format-extra-args -Wno-pointer-sign -Wno-unknown-attributes -Wno-implicit-fallthrough -Wno-misleading-indentation -Wno-frame-larger-than -Wno-enum-conversion
+obj-m += gps_pwr.o
+gps_pwr-y := gpspwr.o
