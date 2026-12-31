@@ -14,6 +14,11 @@ AUDIT_VD="$TURNER_AUDIT/dlkm/vendor_dlkm_a/lib/modules"
 STOCK_SYMVERS="$BDIR/stock_deps.symvers"
 EXTRA_SYMVERS="$BDIR/extra.symvers"
 
+prepare_global17=0
+# Offline Global 17 builds reuse these source layouts in an isolated checkout.
+if [[ ${1:-} == --prepare-global17 ]]; then
+  source "$SCRIPT_DIR/prepare_global17.sh"
+else
 if [ ! -f "$PREP/scripts/mod/modpost" ]; then
   echo "ERROR: $PREP not prepared. Run scripts/build_batch1_mainline.sh first."
   exit 1
@@ -39,6 +44,8 @@ cp -f "$DIST/kernel_aarch64_Module.symvers" "$PREP/Module.symvers"
 ln -sf "$DIST/vmlinux" "$PREP/vmlinux"
 cp -f "$STOCK_SYMVERS" "$EXTRA_SYMVERS"
 
+fi
+
 BUILT_OK=0
 BUILT_FAIL=0
 FAIL_LIST=()
@@ -49,6 +56,10 @@ build_dir() {
   local work="$BDIR/$name"
   shift
   echo "=== [$name] ==="
+  if [[ ${prepare_global17:-0} == 1 ]]; then
+    record_global17 "$name" "$work" "$@"
+    return
+  fi
   if make -C "$PREP" M="$work" \
       ARCH=arm64 LLVM=1 LLVM_IAS=1 \
       DEVICE_MODULES_PATH="$SRC" \

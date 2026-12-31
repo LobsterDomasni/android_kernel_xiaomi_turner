@@ -1843,6 +1843,16 @@ struct PRIV_CMD_HANDLER priv_cmd_handlers_debug[] = {
 		.u4PolicySize = ARRAY_SIZE(u32_policy)
 	},
 #endif
+#if CFG_SUPPORT_CONNSYS_THERMAL
+	{
+		.pcCmdStr  = CMD_SET_THERMAL_LEVEL,
+		.pfHandler = priv_driver_set_thermal_level,
+		.argPolicy = VERIFY_MIN_ARG_NUM,
+		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(2),
+		.policy    = NULL,
+		.u4PolicySize = 0
+	},
+#endif
 	{
 		.pcCmdStr  = CMD_SET_MDVT,
 		.pfHandler = priv_driver_set_mdvt,

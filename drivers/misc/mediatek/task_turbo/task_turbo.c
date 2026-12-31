@@ -32,6 +32,11 @@
 #include <trace/hooks/cgroup.h>
 #include <trace/hooks/sys.h>
 
+#ifdef TURNER_TASK_TURBO
+#include <linux/turner_metis.h>
+#include "sugov/cpufreq.h"
+extern struct cpumask __cpu_pause_mask;
+#endif
 #include <task_turbo.h>
 #include <task_turbo_v.h>
 #include <eas/vip.h>
@@ -726,6 +731,87 @@ static void update_cpu_loading(void)
 	mutex_unlock(&cpu_loading_lock);
 }
 
+#ifdef TURNER_TASK_TURBO
+/* MiCode Klee task loading and active CPU count, without its Loom extensions. */
+static int vip_util_thres = 80;
+module_param(vip_util_thres, int, 0644);
+
+#if IS_ENABLED(CONFIG_ARM64)
+unsigned long cpu_cap_ceiling(int cpu)
+{
+	unsigned long cap_ceiling;
+
+	cap_ceiling = min_t(unsigned long, arch_scale_cpu_capacity(cpu),
+		get_cpu_gear_uclamp_max_capacity(cpu));
+	return clamp_t(unsigned long, cap_ceiling,
+		READ_ONCE(per_cpu(min_freq_scale, cpu)), READ_ONCE(per_cpu(max_freq_scale, cpu)));
+}
+#endif
+
+unsigned long get_tgid_util(int tgid)
+{
+	struct task_struct *p, *t;
+	unsigned long vip_total_util = 0;
+	int i = 0;
+
+	rcu_read_lock();
+	p = find_task_by_vpid(tgid);
+	if (!p) {
+		rcu_read_unlock();
+		return 0;
+	}
+
+	get_task_struct(p);
+	for_each_thread(p, t) {
+		i++;
+		if (i > 200)
+			break;
+		get_task_struct(t);
+		if (READ_ONCE(t->__state) == TASK_RUNNING)
+			vip_total_util += task_util(t);
+		put_task_struct(t);
+	}
+	put_task_struct(p);
+	rcu_read_unlock();
+
+	return vip_total_util;
+}
+EXPORT_SYMBOL(get_tgid_util);
+
+bool is_util_overhigh(unsigned long util)
+{
+	int cpu;
+	unsigned long total_capacity = 0;
+
+	for_each_online_cpu(cpu) {
+		total_capacity += min(cpu_cap_ceiling(cpu), cpu_rq(cpu)->cpu_capacity);
+	}
+	if (util*100 > vip_util_thres*total_capacity)
+		return true;
+
+	return false;
+}
+EXPORT_SYMBOL(is_util_overhigh);
+
+static inline void cpumask_complement(struct cpumask *dstp,
+				      const struct cpumask *srcp)
+{
+	bitmap_complement(cpumask_bits(dstp), cpumask_bits(srcp),
+					      nr_cpumask_bits);
+}
+
+int tt_cpu_count_check(void)
+{
+	cpumask_t count_mask = CPU_MASK_NONE;
+
+	cpumask_complement(&count_mask, &__cpu_pause_mask);
+	cpumask_and(&count_mask, &count_mask, cpu_online_mask);
+
+	return cpumask_weight(&count_mask);
+}
+
+#endif
+
 int (*tt_vip_algo_hook)(int ct_vip_qualified, int ssid_tgid, int sui_tgid, int f_tgid, bool touching) = NULL;
 EXPORT_SYMBOL(tt_vip_algo_hook);
 
@@ -759,6 +845,10 @@ static void tt_vip(void)
 
 	mutex_lock(&wi_lock);
 
+#ifdef TURNER_TASK_TURBO
+	/* Global 17 suppresses the boost with four or fewer available CPUs. */
+	ct_vip_qualified = ct_vip_qualified && tt_cpu_count_check() > 4;
+#endif
 	if (tt_vip_algo_hook)
 		tt_vip_algo_hook(ct_vip_qualified, ssid_tgid, sui_tgid, f_tgid, touching);
 
@@ -1211,11 +1301,19 @@ static void probe_android_rvh_select_task_rq_fair(void *ignore, struct task_stru
 							int prev_cpu, int sd_flag,
 							int wake_flags, int *target_cpu)
 {
+#ifdef TURNER_TASK_TURBO
+	mi_select_task_rq_fair(p, prev_cpu, sd_flag, wake_flags, target_cpu);
+	if (get_vip_task_prio(p) != NOT_VIP || migt_sched_enable_fair())
+		return;
+
+	*target_cpu = p && !metis_vip_task(p) ? select_turbo_cpu(p) : -1;
+#else
 	/* skip if p is vip */
 	if (get_vip_task_prio(p) != NOT_VIP)
 		return;
 
 	*target_cpu = select_turbo_cpu(p);
+#endif
 }
 
 static inline struct task_struct *rwsem_owner(struct rw_semaphore *sem)

@@ -27,6 +27,7 @@
 #include <uapi/linux/dma-buf.h>
 
 #include <linux/iommu.h>
+#include <linux/rcupdate.h>
 #include "mtk_heap_priv.h"
 #include "mtk_heap.h"
 #define CREATE_TRACE_POINTS
@@ -1758,16 +1759,22 @@ EXPORT_SYMBOL_GPL(is_system_heap_dmabuf);
 
 static int is_mtk_dmabuf(const struct dma_buf *dmabuf)
 {
+	is_mtk_heap_dmabuf_cb check;
+	int match;
+
 	if (IS_ERR_OR_NULL(dmabuf))
 		return 0;
 
 	if (dmabuf->ops == &mtk_mm_heap_buf_ops ||
 	    dmabuf->ops == &system_heap_buf_ops ||
-	    dmabuf->ops == &mtk_slc_heap_buf_ops ||
-	    (is_sec_heap_dmabuf && is_sec_heap_dmabuf(dmabuf)))
+	    dmabuf->ops == &mtk_slc_heap_buf_ops)
 		return 1;
 
-	return 0;
+	rcu_read_lock();
+	check = smp_load_acquire(&is_sec_heap_dmabuf);
+	match = check && check(dmabuf);
+	rcu_read_unlock();
+	return match;
 }
 
 int is_uncached_dmabuf(const struct dma_buf *dmabuf)

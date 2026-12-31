@@ -601,7 +601,7 @@ void mtk_select_task_rq_rt(void *data, struct task_struct *p, int source_cpu,
 	struct cpumask *lowest_mask = this_cpu_cpumask_var_ptr(mtk_select_rq_rt_mask);
 	struct rt_energy_aware_output rt_ea_output;
 
-	mi_select_task_rq_fair(data, p, sd_flag, flags, target_cpu);
+	mi_select_task_rq_fair(p, source_cpu, sd_flag, flags, target_cpu);
 
 	if (!get_eas_hook())
 		return;

@@ -1524,7 +1524,13 @@ static int btmtk_uart_wait_tty_buffer_clean(struct btmtk_dev *bdev, bool do_flus
 			/* stop uart auto send next pkt to avoid flush conflict with send pkt */
 #if (KERNEL_VERSION(5, 14, 0) < LINUX_VERSION_CODE)
 			cif_dev->tty->flow.stopped = true;
+#ifdef TURNER_BT_UART_FLUSH
+			mtk8250_set_flush_flag(cif_dev->tty, true);
+#endif
 			tty_driver_flush_buffer(cif_dev->tty);
+#ifdef TURNER_BT_UART_FLUSH
+			mtk8250_set_flush_flag(cif_dev->tty, false);
+#endif
 			cif_dev->tty->flow.stopped = false;
 #else
 			cif_dev->tty->stopped = true;
@@ -2087,10 +2093,16 @@ static int btmtk_uart_tty_probe(struct tty_struct *tty)
 	cif_dev->stp_dlen = 0;
 
 	/* definition changed!! */
+#ifdef TURNER_BT_UART_FLUSH
+	mtk8250_set_flush_flag(tty, true);
+#endif
 	if (tty->ldisc->ops->flush_buffer)
 		tty->ldisc->ops->flush_buffer(tty);
 
 	tty_driver_flush_buffer(tty);
+#ifdef TURNER_BT_UART_FLUSH
+	mtk8250_set_flush_flag(tty, false);
+#endif
 
 	BTMTK_DBG("%s: tty done %p", __func__, tty);
 
@@ -2274,11 +2286,18 @@ static int btmtk_uart_tty_ioctl(struct tty_struct *tty, struct file *file,
 		BTMTK_INFO("%s: ucDataLenLSB = %02x, ucDataLenMSB = %02x", __func__, sConnxo_cfg.ucDataLenLSB, sConnxo_cfg.ucDataLenMSB);
 		break;
 	default:
-		/* pr_info("<!!> n_tty_ioctl_helper <!!>\n"); */
+#ifdef TURNER_BT_UART_FLUSH
+		down(&cif_dev->tty_flush_sem);
+		mtk8250_set_flush_flag(cif_dev->tty, true);
+#endif
 #if (KERNEL_VERSION(5, 16, 0) <= LINUX_VERSION_CODE)
 		err = n_tty_ioctl_helper(tty, cmd, arg);
 #else
 		err = n_tty_ioctl_helper(tty, file, cmd, arg);
+#endif
+#ifdef TURNER_BT_UART_FLUSH
+		mtk8250_set_flush_flag(cif_dev->tty, false);
+		up(&cif_dev->tty_flush_sem);
 #endif
 		break;
 	};

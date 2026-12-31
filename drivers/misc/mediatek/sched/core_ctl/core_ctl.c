@@ -60,6 +60,9 @@ struct cluster_data {
 	int nr_down;
 	int need_spread_cpus;
 	unsigned int cluster_id;
+#ifdef TURNER_CORECTL_METIS
+	unsigned int boot_min_cpus;
+#endif
 	unsigned int min_cpus;
 	unsigned int max_cpus;
 	unsigned int first_cpu;
@@ -442,6 +445,27 @@ static inline int core_ctl_resume_cpu(unsigned int cpu)
 
 	return ret;
 }
+
+#ifdef TURNER_CORECTL_METIS
+extern void register_corectl_boost_hook(void (*boost)(unsigned int cid,
+						    unsigned int count));
+
+/* Global 17 restores the initial per-cluster minimum on a zero request. */
+static void oem_corectl_boost_cpu(unsigned int cid, unsigned int count)
+{
+	struct cluster_data *cluster;
+	unsigned long flags;
+
+	if (cid >= num_clusters || cid >= MAX_CLUSTERS)
+		return;
+	cluster = &cluster_state[cid];
+	spin_lock_irqsave(&core_ctl_state_lock, flags);
+	cluster->min_cpus = min(count ?: cluster->boot_min_cpus,
+				cluster->max_cpus);
+	spin_unlock_irqrestore(&core_ctl_state_lock, flags);
+	wake_up_core_ctl_thread(cluster);
+}
+#endif
 
 static void set_min_cpus(struct cluster_data *cluster, unsigned int val)
 {
@@ -2024,6 +2048,9 @@ static int cluster_init(const struct cpumask *mask)
 	cluster->nr_assist = 0;
 
 	cluster->min_cpus = default_min_cpus[cluster->cluster_id];
+#ifdef TURNER_CORECTL_METIS
+	cluster->boot_min_cpus = cluster->min_cpus;
+#endif
 
 	if (cluster->cluster_id ==
 			(arch_get_nr_clusters() - 1))
@@ -2453,6 +2480,10 @@ static int __init core_ctl_init(void)
 		pr_info("%s: Could not register register_pt_isolate_cb\n", TAG);
 
 	initialized = true;
+#ifdef TURNER_CORECTL_METIS
+	/* Publish only after all fallible setup and worker creation. */
+	register_corectl_boost_hook(oem_corectl_boost_cpu);
+#endif
 	return 0;
 
 failed_deprob:
@@ -2467,6 +2498,10 @@ failed:
 	return ret;
 }
 
+module_init(core_ctl_init);
+
+/* The Global 17 Metis provider retains a raw callback without a detach barrier. */
+#ifndef TURNER_CORECTL_METIS
 static void __exit core_ctl_exit(void)
 {
 	exit_sched_avg();
@@ -2474,8 +2509,8 @@ static void __exit core_ctl_exit(void)
 	tracepoint_synchronize_unregister();
 }
 
-module_init(core_ctl_init);
 module_exit(core_ctl_exit);
+#endif
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Mediatek Inc.");

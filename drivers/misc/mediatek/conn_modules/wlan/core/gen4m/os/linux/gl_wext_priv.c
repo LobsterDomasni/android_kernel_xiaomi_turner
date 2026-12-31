@@ -19,6 +19,9 @@
  */
 #include "precomp.h"
 #include "gl_os.h"
+#if CFG_SUPPORT_CONNSYS_THERMAL
+#include "conn_power_throttling.h"
+#endif
 #include "gl_wext_priv.h"
 #include "gl_cmd_validate.h"
 #include "gl_hook_api.h"
@@ -1334,6 +1337,9 @@ __priv_set_struct(struct net_device *prNetDev,
 		break; /* case PRIV_CMD_GET_WIFI_TYPE: */
 
 	/* dynamic tx power control */
+#if CFG_SUPPORT_CONNSYS_THERMAL
+	case PRIV_CMD_SET_THERMAL_LEVEL:
+#endif
 	case PRIV_CMD_SET_PWR_CTRL:
 		{
 			char *pCommand = NULL;
@@ -5335,6 +5341,43 @@ err:
 
 	return i4BytesWritten;
 }
+
+#if CFG_SUPPORT_CONNSYS_THERMAL
+/* Adapted from MiCode MTK_kernel_modules, dali, fe0fa7ff68a2.
+ * Levels 10 and above address all connectivity subsystems.
+ */
+int priv_driver_set_thermal_level(struct net_device *dev, char *cmd, int len)
+{
+	int8_t *argv[WLAN_CFG_ARGV_MAX] = { 0 };
+	int32_t argc = 0;
+	uint32_t value;
+	enum conn_pwr_drv_type type = CONN_PWR_DRV_WIFI;
+	enum conn_pwr_low_battery_level level;
+
+	if (!dev || !cmd || len <= 0 || !*((struct GLUE_INFO **)netdev_priv(dev)))
+		return -EINVAL;
+	wlanCfgParseArgument(cmd, &argc, argv);
+	if (argc < 2 || kalkStrtou32(argv[1], 0, &value))
+		return -EINVAL;
+	if (value >= 10) {
+		type = CONN_PRW_DRV_ALL;
+		value -= 10;
+	}
+	switch (value) {
+	case 1:
+		level = CONN_PWR_THR_LV_1;
+		break;
+	case 2:
+	case 3:
+		level = CONN_PWR_THR_LV_2;
+		break;
+	default:
+		level = CONN_PWR_THR_LV_0;
+		break;
+	}
+	return conn_pwr_set_customer_level(type, level) < 0 ? -1 : 0;
+}
+#endif
 
 int priv_driver_set_mdvt(struct net_device *prNetDev, char *pcCommand,
 			int i4TotalLen)

@@ -15,6 +15,11 @@ AUDIT_VD="$TURNER_AUDIT/dlkm/vendor_dlkm_a/lib/modules"
 STOCK_SYMVERS="$BDIR/stock_deps.symvers"
 EXTRA_SYMVERS="$BDIR/extra.symvers"
 
+prepare_global17=0
+# Offline Global 17 builds reuse these source layouts in an isolated checkout.
+if [[ ${1:-} == --prepare-global17 ]]; then
+  source "$SCRIPT_DIR/prepare_global17.sh"
+else
 if [ ! -f "$PREP/scripts/mod/modpost" ]; then
   echo "ERROR: $PREP not prepared."
   exit 1
@@ -71,6 +76,8 @@ merge_all_symvers
 cp -f "$DIST/kernel_aarch64_Module.symvers" "$PREP/Module.symvers"
 ln -sf "$DIST/vmlinux" "$PREP/vmlinux"
 
+fi
+
 BUILT_OK=0
 BUILT_FAIL=0
 FAIL_LIST=()
@@ -80,6 +87,10 @@ build_dir() {
   local work="$BDIR/$name"
   shift
   echo "=== [$name] ==="
+  if [[ ${prepare_global17:-0} == 1 ]]; then
+    record_global17 "$name" "$work" "$@"
+    return
+  fi
   if make -C "$PREP" M="$work" \
       ARCH=arm64 LLVM=1 LLVM_IAS=1 \
       DEVICE_MODULES_PATH="$SRC" \
@@ -275,7 +286,7 @@ ln -sf "$VC_SRC/v2/"*.c "$VC_SRC/v2/"*.h "$w/v2/"
 cat > "$w/Kbuild" <<KB
 ccflags-y += -I\$(src) -I\$(src)/vdec -I\$(src)/v2 $VC_INC -DCONFIG_MTK_TINYSYS_VCP_SUPPORT=1 -DCONFIG_MTK_TINYSYS_VCP_V2_SUPPORT=1 -DCONFIG_VIDEO_MEDIATEK_VCODEC_V2=1 -DCONFIG_DEVICE_MODULES_VIDEO_MEDIATEK_VCODEC=1 -DCONFIG_DEVICE_MODULES_MTK_IOMMU=1 -DCONFIG_DEVICE_MODULES_ARM_SMMU_V3=1 -DCONFIG_MTK_SLBC=1 -DCONFIG_INTERCONNECT_MTK_EXTENSION=1 -DCONFIG_MTK_IOMMU_MISC_DBG=1 -include $SRC/drivers/misc/mediatek/vcp/rv_v2/vcp_helper.h -DCONFIG_MTK_EMI=1 -DCONFIG_MTK_MMDVFS=1
 obj-m += mtk-vcodec-dec-v2.o
-mtk-vcodec-dec-v2-y := vdec/vdec_vcp_if.o mtk_vcodec_dec_drv.o vdec_drv_if.o mtk_vcodec_dec.o mtk_vcodec_dec_pm.o mtk_vcodec_dec_slc.o v2/mtk_vcodec_dec_pm_plat.o v2/vcodec_dvfs.o
+mtk-vcodec-dec-v2-y := ${global17_vdec_objects:-} vdec/vdec_vcp_if.o mtk_vcodec_dec_drv.o vdec_drv_if.o mtk_vcodec_dec.o mtk_vcodec_dec_pm.o mtk_vcodec_dec_slc.o v2/mtk_vcodec_dec_pm_plat.o v2/vcodec_dvfs.o
 KB
 build_dir "mtk-vcodec-dec-v2"
 
@@ -287,7 +298,7 @@ ln -sf "$VC_SRC/v2/"*.c "$VC_SRC/v2/"*.h "$w/v2/"
 cat > "$w/Kbuild" <<KB
 ccflags-y += -I\$(src) -I\$(src)/venc -I\$(src)/v2 $VC_INC -DCONFIG_MTK_TINYSYS_VCP_SUPPORT=1 -DCONFIG_MTK_TINYSYS_VCP_V2_SUPPORT=1 -DCONFIG_VIDEO_MEDIATEK_VCODEC_V2=1 -DCONFIG_DEVICE_MODULES_VIDEO_MEDIATEK_VCODEC=1 -DCONFIG_DEVICE_MODULES_MTK_IOMMU=1 -DCONFIG_DEVICE_MODULES_ARM_SMMU_V3=1 -DCONFIG_MTK_SLBC=1 -DCONFIG_INTERCONNECT_MTK_EXTENSION=1 -DCONFIG_MTK_IOMMU_MISC_DBG=1 -include $SRC/drivers/misc/mediatek/vcp/rv_v2/vcp_helper.h -DCONFIG_MTK_EMI=1 -DCONFIG_MTK_MMDVFS=1 -DCONFIG_MTK_TRUSTED_MEMORY_SUBSYSTEM=1
 obj-m += mtk-vcodec-enc-v2.o
-mtk-vcodec-enc-v2-y := venc/venc_vcp_if.o mtk_vcodec_enc_drv.o venc_drv_if.o mtk_vcodec_enc.o mtk_vcodec_enc_pm.o v2/mtk_vcodec_enc_pm_plat.o v2/vcodec_dvfs.o
+mtk-vcodec-enc-v2-y := ${global17_venc_objects:-} venc/venc_vcp_if.o mtk_vcodec_enc_drv.o venc_drv_if.o mtk_vcodec_enc.o mtk_vcodec_enc_pm.o v2/mtk_vcodec_enc_pm_plat.o v2/vcodec_dvfs.o
 KB
 build_dir "mtk-vcodec-enc-v2"
 

@@ -9,6 +9,7 @@
 #include <linux/sched.h>
 #include <linux/cpumask.h>
 #include <linux/export.h>
+#include <linux/turner_metis.h>
 
 struct rq;
 struct sched_entity;
@@ -80,7 +81,6 @@ struct metis_choose_cpu_args {
 	EXPORT_SYMBOL_GPL(unregister_game_##name##_hook)
 
 extern mi_sched_detect_f migt_sched_enable;
-extern bool migt_sched_enable_fair(void);
 
 extern struct enqueue_task_fair_hooks mi_enqueue_task_fair_func[MI_SCHED_TYPE];
 extern struct dequeue_task_fair_hooks mi_dequeue_task_fair_func[MI_SCHED_TYPE];
@@ -111,10 +111,9 @@ extern void metis_tp_fixup_cumulative_runnable_avg_hook(struct rq *rq,
 							s64 pred_demand_delta,
 							int cmd, void *grp,
 							u64 wallclock);
-extern bool metis_vip_task(struct task_struct *p);
+
 extern bool mi_lb_enable(struct task_struct *p, int dst_cpu);
-extern void mi_select_task_rq_fair(void *data, struct task_struct *p,
-				   int sd_flag, int flags, int *target_cpu);
+
 extern bool metis_coldstart_skip_thiscpu_rt(struct task_struct *p, int cpu);
 extern void metis_coldstart_rt_find_lowest_rq(struct task_struct *p,
 					      struct cpumask *lowest_mask,

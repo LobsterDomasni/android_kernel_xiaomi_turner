@@ -151,6 +151,11 @@
 #endif
 #define PRIV_CMD_SHOW_CHANNEL		46
 
+#if CFG_SUPPORT_CONNSYS_THERMAL
+#define PRIV_CMD_SET_THERMAL_LEVEL 52
+#define CMD_SET_THERMAL_LEVEL "SET_THERMAL_LEVEL"
+int priv_driver_set_thermal_level(struct net_device *dev, char *cmd, int len);
+#endif
 #define PRIV_CMD_SET_MDVT		47
 
 /* 802.3 Objects (Ethernet) */

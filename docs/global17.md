@@ -18,10 +18,54 @@ Camera, audio and Bluetooth were enumerated. Capture, playback and accessory tes
 
 ## Reading the module comparison
 
-The [TSV](global17-differences.tsv) records versioned symbols grouped by consumer and provider. The reference edges come from the running mixed system. The check joins each consumer's imports to the provider's exports by name and CRC. Where the same module name appears on two partitions, the check accepts a match from either copy. File counts include duplicate names across partitions.
+The reference consists of [966 consumer and provider pairs](../configs/turner_global17_imports.tsv) observed on the running mixed system. The check joins each consumer's imports to the provider's exports by symbol name and CRC. When two partitions contain the same module name, either copy can account for a symbol. File counts include duplicates.
 
-The mixed set accounted for 966 observed relationships. The larger offline set retained 875. Of these, 22 lost some previous symbols. A further 91 relationships disappeared entirely. The 113 reductions affect 58 consumers. Nine additional rows contain additions only. Removed imports can reflect different configuration or implementation choices. Investigate them before drawing conclusions about feature parity.
+| Offline check | Initial candidate | Revised candidate |
+| --- | ---: | ---: |
+| Observed pairs with at least one match | 875 | 966 |
+| Pairs missing all reference symbols | 91 | 0 |
+| Pairs missing some reference symbols | 22 | 3 |
+| Consumers missing reference symbols | 58 | 2 |
+| Missing symbols counted per pair | 222 | 5 |
 
-For example, the candidate ged module lacks the two DRM FPS notification imports used on the test tablet. Inspect CONFIG_DEVICE_MODULES_DRM_MEDIATEK and the effective flags for ged_kpi.c. Check frame-rate transitions on hardware once that path has been reconciled.
+The [initial report](global17-differences.tsv) remains the baseline. The [revised report](global17-remaining.tsv) uses a dash for an empty field. Of 58 affected consumers, 56 recovered every previously missing import on these edges. The rebuild also included §scheduler§ and §system_heap§ for corresponding changes to shared interfaces.
 
-The stock and mixed sets both lacked a provider for mtk_spmi_pmic_get_glitch_cnt required by mtk_mbraink_v6991. That module was absent from the live set. The extended candidate includes an extra SPMI provider and passes the import check. It has not been installed as a complete set.
+The five remaining imports detach MIGT hooks from Metis and mi_schedule, or FPSGO from DRM. Both modules stay resident because callers can retain callback pointers. Restoring unload requires safe callback detachment and a wait for in-flight calls. Avoid force unloading these modules. The revised set also has 28 additional imports across nine observed pairs. The check covers only observed links. Kernel imports, new edges, unobserved hardware, initialization order and callback arguments need separate review.
+
+For example, GED again imports both DRM frame-rate notification functions. Real refresh-rate transitions still need a device test. The tests in §scripts/test_global17.py§ check Metis argument forwarding, Task Turbo selection, CPU minimums and Wi-Fi level conversion on a Linux host.
+
+## Checking all imported names
+
+A second comparison uses §llvm-nm -u§ on each of the 58 rebuilt files and its counterpart in the mixed reference. It includes calls to the kernel and providers outside the observed graph. The name sets matched in 51 cases. The [seven remaining differences](global17-import-names.tsv) are independent of the two resident modules above. Name equality alone cannot establish equal code or behavior.
+
+- GPS has different device wakeup and open-delay calls. Check suspend, interrupted opens and concurrent clients before replacing the reference driver.
+- The two ISP drivers use different allocation paths. Check probe failure, camera open and teardown. Bluetooth differs in its firmware logging command parser.
+- The secure heap adds a reader grace period. Review scheduler teardown and audio DSP activity separately.
+
+To generate this report from the two reference directories and the offline output, run the following command after the rebuild.
+
+§§§bash
+python3 scripts/compare_global17_imports.py --reference "$MIXED_VB" "$MIXED_VD" --candidate "$WORK/candidate"
+§§§
+
+## Offline rebuild
+
+Use Linux with a case-sensitive filesystem, Python 3.9+, GNU Make, binutils, the GKI Clang/LLVM tools and a prepared ARM64 build tree. Supply your own extracted modules. This step assumes that the existing extended candidate and kernel build are already available.
+
+- §BASE/vb§ and §BASE/vd§ hold flat directories of vendor_boot and vendor_dlkm modules. The tested input had 277 and 263 files respectively.
+- §SYSTEM§ points to the matching system_dlkm directory with 78 modules.
+- §PREP§ contains the prepared GKI output, its §source§ link, §Module.symvers§ and §scripts/mod/modpost§. §SYMVERS§ points to the same kernel's §vmlinux.symvers§.
+- Choose a fresh §WORK§ path without spaces outside the source inputs. Its parent must exist. Set these five shell variables before running the commands below.
+
+§§§bash
+source scripts/env.sh
+python3 scripts/rebuild_global17.py --base "$BASE" --system "$SYSTEM" \
+    --prep "$PREP" --symvers "$SYMVERS" --work "$WORK" --parallel 3 --jobs 3
+(cd "$WORK/candidate" && sha256sum -c manifest.sha256)
+§§§
+
+The tested run checked 35,013 imports including module_layout in 618 files. Bluetooth still emits undefined preprocessor flag warnings for §BTMTK_ISOC_TEST§ and §CFG_GKI_SUPPORT§.
+
+The script copies sources to a scratch tree, prepares the module layouts, derives provider versions from supplied modules, rebuilds the [profile](../configs/turner_global17.tsv) and copies unchanged modules through. It checks all required imports, then compares the observed links. An unexpected loss or a missing provider link fails the build. Inspect §candidate/differences.tsv§ for additions and §logs/§ for build details. Output consists of individual modules for offline review. No partition images are generated or installed.
+
+The stock and mixed sets both lacked a provider for §mtk_spmi_pmic_get_glitch_cnt§ required by §mtk_mbraink_v6991§. That module was absent from the live set. The extended candidate includes an extra SPMI provider. A pure stock input cannot reproduce this candidate. The extended set has not been installed or validated on hardware.

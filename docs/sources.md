@@ -12,3 +12,10 @@ The following public checkouts were used for research and source porting. This l
 - [micode_mtk_mod_goya at 40bbe0153d77](https://github.com/MiCode/MTK_kernel_modules/tree/40bbe0153d775dc79aad2911785a143f233d190a)
 - [oneplus_mt6991 at 76d6e1e5b8de](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_mt6991/tree/76d6e1e5b8deb0bcd00355d7a9e68638a501d8bc)
 - [oppo_mt6991 at de3b97228398](https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_mt6991/tree/de3b972283986d7e9e93ff2e2568dd70cee70136)
+
+## Global 17 integration
+
+- The Wi-Fi thermal command follows the Dali connectivity sources. The port rejects malformed levels before calling the power driver.
+- The VCU and VCP object lists follow Goya. MT6991 uses the existing SMMU, thermal and device information code paths through per-module build flags.
+- The secure heap callback follows Warhol. The reader holds an RCU read lock through the call and the provider waits for readers before teardown.
+- Task Turbo uses Klee CPU capacity and task utilization helpers. The Metis argument order, CPU minimum restore behavior and Bluetooth UART flush sites were checked against Global 17 ARM64 modules. These adaptations have only been tested offline.

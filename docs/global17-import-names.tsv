@@ -1,0 +1,8 @@
+module	missing	added
+btmtk_uart_unify	kstrtoll	-
+gps_drv_dl_v062	device_set_wakeup_capable,device_wakeup_disable,device_wakeup_enable,ktime_get,msleep,pm_relax,pm_stay_awake,pm_wakeup_dev_event	__copy_overflow
+imgsensor_isp8	vfree,vzalloc	-
+mtk_hcp_isp8	vfree,vzalloc	devm_kfree
+mtk_sec_heap	-	synchronize_rcu
+scheduler	tracepoint_probe_unregister	mul_u64_u64_div_u64,proc_remove
+snd_soc_mtk_common	-	is_adsp_feature_in_active

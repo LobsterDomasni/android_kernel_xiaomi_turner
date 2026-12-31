@@ -17,6 +17,11 @@
 #include <dt-bindings/memory/mtk-memory-port.h>
 #include <uapi/linux/dma-buf.h>
 
+#ifdef TURNER_SEC_HEAP_CALLBACK
+typedef int (*is_mtk_heap_dmabuf_cb)(const struct dma_buf *dmabuf);
+extern is_mtk_heap_dmabuf_cb is_sec_heap_dmabuf;
+#endif
+
 #define P2K(x) ((x) << (PAGE_SHIFT - 10))	/* Converts #Pages to KB */
 #define P2M(x) ((x) >> (20 - PAGE_SHIFT))	/* Converts #Pages to MB */
 

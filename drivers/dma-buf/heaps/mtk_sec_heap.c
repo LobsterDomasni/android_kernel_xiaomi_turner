@@ -33,6 +33,7 @@
 #endif
 #include <public/trusted_mem_api.h>
 #include "page_pool.h"
+#include <linux/rcupdate.h>
 #include "mtk_heap_priv.h"
 #include "mtk_heap.h"
 #include "mtk_sec_heap.h"
@@ -2308,6 +2309,10 @@ static int __init mtk_sec_heap_init(void)
 		goto err;
 	}
 
+#ifdef TURNER_SEC_HEAP_CALLBACK
+	/* MiCode warhol publishes this hook after both heap classes succeed. */
+	smp_store_release(&is_sec_heap_dmabuf, is_mtk_sec_heap_dmabuf);
+#endif
 	pr_info("%s-\n", __func__);
 
 	return 0;
@@ -2321,6 +2326,10 @@ err:
 
 static void __exit mtk_sec_heap_exit(void)
 {
+#ifdef TURNER_SEC_HEAP_CALLBACK
+	WRITE_ONCE(is_sec_heap_dmabuf, NULL);
+	synchronize_rcu();
+#endif
 	kfree(mtk_sec_heap_page);
 	kfree(mtk_sec_heap_region);
 

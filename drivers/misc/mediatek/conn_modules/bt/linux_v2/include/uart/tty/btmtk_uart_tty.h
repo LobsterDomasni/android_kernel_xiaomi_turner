@@ -27,6 +27,11 @@
 #include "btmtk_proj_sp.h"
 #endif
 
+#ifdef TURNER_BT_UART_FLUSH
+/* Exported by the MT6991 8250 driver. May sleep under uart_mutex. */
+void mtk8250_set_flush_flag(struct tty_struct *tty, bool status);
+#endif
+
 #define HCI_HEADER_LEN	4
 
 struct btmtk_stp_hdr {

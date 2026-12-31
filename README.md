@@ -14,8 +14,8 @@ The reference system was Global `OS4.0.3.0.XAOMIXM` on an unlocked tablet. Andro
 | Configuration | Evidence |
 | --- | --- |
 | Running configuration | 123 rebuilt vendor_boot files and two rebuilt vendor_dlkm touch drivers. The other 414 vendor files matched the factory set. |
-| Extended candidate | 618 module files including system_dlkm. All 34,750 checked imports resolved in the offline test. |
-| Remaining differences | 58 consumers lost some or all of their previous imports from one or more providers. [See the comparison](docs/global17-differences.tsv). |
+| Extended candidate | The [Global 17 profile](configs/turner_global17.tsv) rebuilt 58 modules against a prepared GKI. All 35,013 checked imports across 618 files resolved with matching CRCs offline. |
+| Observed provider links | The candidate retains all 966 links observed on the mixed system. Five unregister imports remain absent in two resident modules. Seven of the 58 rebuilt modules have [different import lists](docs/global17-import-names.tsv) when kernel calls are included. [Results and build instructions](docs/global17.md#offline-rebuild). |
 
 [Testing notes and limitations](docs/global17.md) · [Source references](docs/sources.md) · [Device trees](dts/README.md)
 
@@ -27,7 +27,7 @@ On Linux or WSL2, use a Linux filesystem and install Bash, Python 3, GCC, libc d
 bash scripts/test_preview.sh
 ```
 
-These tests compile selected production functions against test doubles. They exercise Novatek startup, touch frame delivery, memory management, charger recovery and scheduler logic. To compile and apply the device-tree overlay with dtc and fdtoverlay installed, run `bash scripts/verify_dts.sh`.
+These tests compile selected production functions against test doubles. They exercise Novatek startup, touch frame delivery, memory management, charger recovery, Wi-Fi thermal commands and scheduler logic. To compile and apply the device-tree overlay with dtc and fdtoverlay installed, run `bash scripts/verify_dts.sh`.
 
 ## Build the GKI base
 
