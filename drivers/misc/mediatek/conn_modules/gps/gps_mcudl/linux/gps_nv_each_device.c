@@ -426,12 +426,6 @@ int  gps_nv_cdev_setup(struct gps_nv_each_device *dev, enum gps_mcusys_nv_data_i
 	dev->cdev.owner = THIS_MODULE;
 	dev->cdev.ops = &gps_nv_each_device_fops;
 
-	result = cdev_add(&dev->cdev, dev->devno, 1);
-	if (result) {
-		GDL_LOGE("nv_id=%d, cdev_add: error=%d", nv_id, result);
-		return result;
-	}
-
 	GDL_LOGD("nv_id=%d, class_create: %s", nv_id, dev->cfg.dev_name);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 	dev->cls = class_create(dev->cfg.dev_name);
@@ -440,31 +434,46 @@ int  gps_nv_cdev_setup(struct gps_nv_each_device *dev, enum gps_mcusys_nv_data_i
 #endif
 	if (IS_ERR(dev->cls)) {
 		GDL_LOGE("nv_id=%d, class_create: %s, failed", nv_id, dev->cfg.dev_name);
-		return -1;
+		result = PTR_ERR(dev->cls);
+		dev->cls = NULL;
+		return result;
 	}
 
 	dev->dev = device_create(dev->cls, NULL, dev->devno, NULL, dev->cfg.dev_name);
 	if (IS_ERR(dev->dev)) {
 		GDL_LOGE("nv_id=%d, device_create: %s, failed", nv_id, dev->cfg.dev_name);
-		return -1;
+		result = PTR_ERR(dev->dev);
+		dev->dev = NULL;
+		goto destroy_class;
 	}
 
+
+	/* Publish only after the backing device is ready. */
+	result = cdev_add(&dev->cdev, dev->devno, 1);
+	if (result) {
+		GDL_LOGE("nv_id=%d, cdev_add: error=%d", nv_id, result);
+		goto destroy_device;
+	}
 	return 0;
+
+destroy_device:
+	device_destroy(dev->cls, dev->devno);
+	dev->dev = NULL;
+destroy_class:
+	class_destroy(dev->cls);
+	dev->cls = NULL;
+	return result;
 }
 
 void gps_nv_cdev_cleanup(struct gps_nv_each_device *p_dev, enum gps_mcusys_nv_data_id nv_id)
 {
-	if (p_dev->dev) {
-		device_destroy(p_dev->cls, p_dev->devno);
-		p_dev->dev = NULL;
-	}
-
-	if (p_dev->cls) {
-		class_destroy(p_dev->cls);
-		p_dev->cls = NULL;
-	}
-
+	if (!p_dev->dev)
+		return;
 	cdev_del(&p_dev->cdev);
+	device_destroy(p_dev->cls, p_dev->devno);
+	p_dev->dev = NULL;
+	class_destroy(p_dev->cls);
+	p_dev->cls = NULL;
 }
 
 void gps_nv_device_context_init(void)

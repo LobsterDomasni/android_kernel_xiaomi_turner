@@ -223,8 +223,13 @@ build_dir "mtk-sp-spk-amp"
 w="$BDIR/snd-soc-mtk-common"; rm -rf "$w"; mkdir -p "$w"
 ln -sf "$SND_MTK/common/"*.c "$w/"
 ln -sf "$SND_MTK/common/"*.h "$w/" 2>/dev/null || true
+# Global 17 uses modular ADSP. IS_ENABLED still sees the DSP interfaces.
+afe_adsp_flag=-DCONFIG_MTK_AUDIODSP_SUPPORT=1
+if [[ $prepare_global17 == 1 ]]; then
+  afe_adsp_flag=-DCONFIG_MTK_AUDIODSP_SUPPORT_MODULE=1
+fi
 cat > "$w/Kbuild" <<KB
-ccflags-y += -I\$(src) $AUDIO_INC $COMMON_INC -DCONFIG_SND_SOC_MTK_SRAM=1 -DCONFIG_SND_SOC_MTK_SMART_PHONE=1 -DCONFIG_MTK_AUDIODSP_SUPPORT=1
+ccflags-y += -I\$(src) $AUDIO_INC $COMMON_INC -DCONFIG_SND_SOC_MTK_SRAM=1 -DCONFIG_SND_SOC_MTK_SMART_PHONE=1 $afe_adsp_flag
 obj-m += snd-soc-mtk-common.o
 snd-soc-mtk-common-y := mtk-afe-platform-driver.o mtk-afe-fe-dai.o mtk-mmap-ion.o mtk-usb-offload-ops.o mtk-sram-manager.o mtk-sp-pcm-ops.o mtk-afe-debug.o
 KB

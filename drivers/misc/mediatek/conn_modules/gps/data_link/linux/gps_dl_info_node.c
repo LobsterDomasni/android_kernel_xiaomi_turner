@@ -61,8 +61,8 @@ enum gps_dl_log_info_type {
 
 ssize_t gps_dl_info_node_write(struct file *filp, const char __user *buffer, size_t count, loff_t *f_pos)
 {
-	size_t len = count;
-	char buf[256];
+	char buf[256] = { 0 };
+	size_t len = min_t(size_t, count, sizeof(buf) - 1);
 	char *pBuf;
 	int x = 0, y = 0, z = 0;
 	char *pToken = NULL;

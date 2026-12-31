@@ -2,6 +2,7 @@
 // Copyright (c) 2019 MediaTek Inc.
 
 #include <linux/i2c.h>
+#include <linux/vmalloc.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-ctrls.h>
@@ -1586,6 +1587,30 @@ static int search_sensor(struct adaptor_ctx *ctx)
 	return -EIO;
 }
 
+/* Registered before any other managed resources so thermal callbacks
+ * have been detached by the time the sensor context is released.
+ */
+static void imgsensor_free_ctx(void *data)
+{
+	struct adaptor_ctx *ctx = data;
+
+	kfree(ctx->ctx_pw_seq);
+	vfree(ctx);
+}
+
+static void imgsensor_stop_ae(struct adaptor_ctx *ctx)
+{
+	spin_lock(&ctx->ae_lock);
+	WRITE_ONCE(ctx->ae_accepting, false);
+	spin_unlock(&ctx->ae_lock);
+
+	/* Drop the probe reference, then wait for work still on a timer. */
+	if (!atomic_dec_and_test(&ctx->ae_pending))
+		wait_for_completion(&ctx->ae_drained);
+	if (ctx->adaptor_kworker_task)
+		kthread_stop(ctx->adaptor_kworker_task);
+}
+
 static int imgsensor_probe(struct i3c_i2c_device *client)
 {
 	struct device *dev = adaptor_ixc_get_dev(client);
@@ -1599,9 +1624,16 @@ static int imgsensor_probe(struct i3c_i2c_device *client)
 	int forbid_index;
 	struct device_node *platform_node = NULL;
 
-	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+	ctx = vzalloc(sizeof(*ctx));
 	if (!ctx)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, imgsensor_free_ctx, ctx);
+	if (ret)
+		return ret;
+
+	spin_lock_init(&ctx->ae_lock);
+	atomic_set(&ctx->ae_pending, 1);
+	init_completion(&ctx->ae_drained);
 
 	adaptor_tsrec_cb_ctrl_init(ctx);
 
@@ -1806,8 +1838,12 @@ static int imgsensor_probe(struct i3c_i2c_device *client)
 	if (IS_ERR(ctx->adaptor_kworker_task)) {
 		adaptor_loge(ctx, "failed to start adaptor kthread worker\n");
 		ctx->adaptor_kworker_task = NULL;
-	} else
+	} else {
+		spin_lock(&ctx->ae_lock);
+		WRITE_ONCE(ctx->ae_accepting, true);
+		spin_unlock(&ctx->ae_lock);
 		adaptor_logi(ctx, "adaptor kthread worker init done\n");
+	}
 
 	return 0;
 
@@ -1824,36 +1860,28 @@ free_ctrl:
 static void imgsensor_remove(struct i3c_i2c_device *client)
 {
 	struct v4l2_subdev *sd = adaptor_ixc_get_clientdata(client);
-	struct adaptor_ctx *ctx = to_ctx(sd);
+	struct adaptor_ctx *ctx;
 
-	if (sd == NULL) {
-		adaptor_loge(ctx, "invalid pointer sd\n");
+	if (!sd)
 		return;
-	}
-
-	if (ctx == NULL) {
-		adaptor_loge(ctx, "invalid pointer ctx\n");
-		return;
-	}
-
-	v4l2_async_unregister_subdev(sd);
-	media_entity_cleanup(&sd->entity);
-	v4l2_ctrl_handler_free(sd->ctrl_handler);
-
-	notify_fsync_mgr(ctx, 0);
-
-	if (!ctx->sensor_ws)
-		wakeup_source_unregister(ctx->sensor_ws);
-	ctx->sensor_ws = NULL;
-
-	kfree(ctx->ctx_pw_seq);
-
+	ctx = to_ctx(sd);
 	device_remove_file(ctx->dev, &dev_attr_debug_i2c_ops);
 	device_remove_file(ctx->dev, &dev_attr_debug_pwr_ops);
 	device_remove_file(ctx->dev, &dev_attr_debug_sensor_mode_ops);
-
+	v4l2_async_unregister_subdev(sd);
+	imgsensor_stop_ae(ctx);
+#ifdef __XIAOMI_CAMERA__
+	cancel_work_sync(&ctx->init_work);
+	cancel_work_sync(&ctx->ctrl_work);
+	cancel_work_sync(&ctx->poweroff_work);
+#endif
+	notify_fsync_mgr(ctx, 0);
+	media_entity_cleanup(&sd->entity);
+	v4l2_ctrl_handler_free(sd->ctrl_handler);
+	if (ctx->sensor_ws)
+		wakeup_source_unregister(ctx->sensor_ws);
+	ctx->sensor_ws = NULL;
 	mutex_destroy(&ctx->mutex);
-
 }
 
 

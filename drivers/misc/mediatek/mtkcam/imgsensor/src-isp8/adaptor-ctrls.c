@@ -795,7 +795,10 @@ static void delay_do_set_ae_ctrl(struct kthread_work *work)
 		ctx = _adaptor_work->ctx;
 		if (ctx) {
 			adaptor_logi(ctx, "start working\n");
-			do_set_ae_ctrl(ctx, &_adaptor_work->ae_ctrl);
+			if (READ_ONCE(ctx->ae_accepting))
+				do_set_ae_ctrl(ctx, &_adaptor_work->ae_ctrl);
+			if (atomic_dec_and_test(&ctx->ae_pending))
+				complete(&ctx->ae_drained);
 		}
 
 		kfree(_adaptor_work);
@@ -845,9 +848,21 @@ static int push_do_ae_ctrl_delay_work(struct adaptor_ctx *ctx,
 	memcpy((void *)&_adaptor_work->ae_ctrl, (void *)ctx->hdr_ae_ctrl->p_new.p,
 			sizeof(struct mtk_hdr_ae));
 
-	kthread_queue_delayed_work(&ctx->adaptor_worker,
-							   &_adaptor_work->dwork,
-							   msecs_to_jiffies(delay_ms));
+	spin_lock(&ctx->ae_lock);
+	if (!ctx->ae_accepting) {
+		spin_unlock(&ctx->ae_lock);
+		kfree(_adaptor_work);
+		return -ENODEV;
+	}
+	atomic_inc(&ctx->ae_pending);
+	if (!kthread_queue_delayed_work(&ctx->adaptor_worker, &_adaptor_work->dwork,
+					msecs_to_jiffies(delay_ms))) {
+		atomic_dec(&ctx->ae_pending);
+		spin_unlock(&ctx->ae_lock);
+		kfree(_adaptor_work);
+		return -EBUSY;
+	}
+	spin_unlock(&ctx->ae_lock);
 
 	adaptor_logi(ctx, "queue worker_done %llu\n", time_boot);
 

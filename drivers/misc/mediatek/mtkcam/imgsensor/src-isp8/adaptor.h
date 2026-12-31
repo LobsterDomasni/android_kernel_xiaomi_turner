@@ -4,6 +4,7 @@
 #ifndef __ADAPTOR_H__
 #define __ADAPTOR_H__
 
+#include <linux/completion.h>
 #include <linux/i2c.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
@@ -262,6 +263,11 @@ struct adaptor_ctx {
 	struct work_struct ctrl_work;
 	struct work_struct init_work;
 #endif
+	/* A delayed AE timer may still own the worker after stream-off. */
+	spinlock_t ae_lock;
+	atomic_t ae_pending;
+	struct completion ae_drained;
+	bool ae_accepting;
 };
 #ifdef __XIAOMI_CAMERA__
 extern bool parallel_setting_enable;

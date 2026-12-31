@@ -19,3 +19,6 @@ The following public checkouts were used for research and source porting. This l
 - The VCU and VCP object lists follow Goya. MT6991 uses the existing SMMU, thermal and device information code paths through per-module build flags.
 - The secure heap callback follows Warhol. The reader holds an RCU read lock through the call and the provider waits for readers before teardown.
 - Task Turbo uses Klee CPU capacity and task utilization helpers. The Metis argument order, CPU minimum restore behavior and Bluetooth UART flush sites were checked against Global 17 ARM64 modules. These adaptations have only been tested offline.
+- GPS wake handling, signal checks and suspend timing use MiCode Dali's connectivity/gps sources. The third wake source, retry interval, input length limit and bounded delay follow the Global 17 module. The port serializes open and close per channel and counts users of the shared wake source.
+- The ISP8 camera drivers retain the MediaTek source layout. The inspected Dali, Goya, OnePlus and OPPO versions use managed contiguous allocations for the main objects. Global 17 uses vzalloc. The new lifetime handling is a local adaptation with host tests.
+- The common audio recipe sets CONFIG_MTK_AUDIODSP_SUPPORT_MODULE for the Global 17 layout. The legacy batch configuration is unchanged.

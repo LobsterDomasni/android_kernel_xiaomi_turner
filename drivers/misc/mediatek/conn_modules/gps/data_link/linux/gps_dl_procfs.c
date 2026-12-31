@@ -102,6 +102,20 @@ int gps_dl_procfs_set_met(int y, int z)
 }
 #endif
 
+/* Global 17 option 6 delays a device open before taking a wake lock. */
+static unsigned int g_gps_dev_open_delay_ms;
+
+unsigned int gps_dl_procfs_get_dev_open_delay(void)
+{
+	return READ_ONCE(g_gps_dev_open_delay_ms);
+}
+
+static void gps_dl_procfs_set_dev_open_delay(int ms)
+{
+	if (ms >= 0 && ms <= 500)
+		WRITE_ONCE(g_gps_dev_open_delay_ms, ms);
+}
+
 int gps_dl_procfs_set_opt(int y, int z)
 {
 	if (y == 0)
@@ -144,6 +158,8 @@ int gps_dl_procfs_set_opt(int y, int z)
 			gps_dl_set_show_reg_rw_log(true);
 		rrw_new = gps_dl_show_reg_rw_log();
 		GDL_LOGW("log rrw change: %d to %d", rrw_old, rrw_new);
+	} else if (y == 6) {
+		gps_dl_procfs_set_dev_open_delay(z);
 	}
 
 	return 0;

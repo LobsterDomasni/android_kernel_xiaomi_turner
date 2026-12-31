@@ -6,6 +6,7 @@
 #ifndef _GPS_DL_PROCFS_H
 #define _GPS_DL_PROCFS_H
 
+unsigned int gps_dl_procfs_get_dev_open_delay(void);
 int gps_dl_procfs_setup(void);
 int gps_dl_procfs_remove(void);
 

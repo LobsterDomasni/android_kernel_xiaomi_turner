@@ -25,3 +25,4 @@ for t in regression memory_regression sched_regression; do
     (cd experiments/turner_neon && python3 "$root/experiments/turner_review/$t.py" "$PWD")
 done
 python3 scripts/test_global17.py
+python3 scripts/test_global17_lifecycle.py

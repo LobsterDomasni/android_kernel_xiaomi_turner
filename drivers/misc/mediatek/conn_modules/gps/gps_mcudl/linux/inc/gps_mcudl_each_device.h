@@ -7,6 +7,7 @@
 #define _GPS_MCUDL_EACH_DEVICE_H
 
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/types.h>
@@ -57,6 +58,7 @@ struct gps_mcudl_each_device {
 	unsigned int i_len;
 	wait_queue_head_t r_wq;
 	void *private_data;
+	struct mutex open_lock;
 };
 
 int gps_mcudl_cdev_setup(struct gps_mcudl_each_device *dev, enum gps_mcudl_xid xid);

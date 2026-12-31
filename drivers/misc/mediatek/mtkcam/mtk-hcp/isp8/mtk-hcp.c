@@ -41,6 +41,7 @@
 
 #include "mtk_imgsys-dev.h"
 
+#include <linux/vmalloc.h>
 #include "mtk-hcp.h"
 #include "mtk-hcp-aee.h"
 #include "mtk-hcp-support.h"
@@ -2473,39 +2474,67 @@ int mtk_hcp_partial_flush(struct platform_device *pdev, struct flush_buf_info *b
 }
 EXPORT_SYMBOL(mtk_hcp_partial_flush);
 
+/* Keep the allocation owner outside the shared mtk_hcp layout. Messages
+ * move between queues, so the first list element cannot identify the pool.
+ */
+struct hcp_instance {
+	struct mtk_hcp hcp;
+	struct msg *msgs;
+	bool owns_dma_parms;
+};
+
+static void hcp_free_instance(struct platform_device *pdev, struct mtk_hcp *hcp)
+{
+	struct hcp_instance *instance = container_of(hcp, struct hcp_instance, hcp);
+	int i;
+
+	for (i = 0; i < MODULE_MAX_ID; i++) {
+		if (!hcp->daemon_notify_wq[i])
+			continue;
+		flush_workqueue(hcp->daemon_notify_wq[i]);
+		destroy_workqueue(hcp->daemon_notify_wq[i]);
+	}
+
+	if (hcp_mtkdev == hcp)
+		hcp_mtkdev = NULL;
+	platform_set_drvdata(pdev, NULL);
+	if (instance->owns_dma_parms)
+		pdev->dev.dma_parms = NULL;
+	vfree(instance->msgs);
+	vfree(instance);
+}
+
 static int mtk_hcp_probe(struct platform_device *pdev)
 {
-	struct mtk_hcp *hcp_dev = NULL;
-	struct msg *msgs = NULL;
-	int ret = 0;
-	int i = 0;
+	struct hcp_instance *instance;
+	struct mtk_hcp *hcp_dev;
+	int ret, i;
 
-	dev_info(&pdev->dev, "- E. hcp driver probe.\n");
-	hcp_dev = devm_kzalloc(&pdev->dev, sizeof(*hcp_dev), GFP_KERNEL);
-	if (hcp_dev == NULL)
+	instance = vzalloc(sizeof(*instance));
+	if (!instance)
 		return -ENOMEM;
-
-	hcp_mtkdev = hcp_dev;
+	hcp_dev = &instance->hcp;
 	hcp_dev->dev = &pdev->dev;
 	hcp_dev->mem_ops = &mtk_hcp_dma_contig_memops;
 
 	hcp_dev->data = of_device_get_match_data(&pdev->dev);
 
 	platform_set_drvdata(pdev, hcp_dev);
-	dev_set_drvdata(&pdev->dev, hcp_dev);
 
 	hcp_dev->smmu_dev = mtk_smmu_get_shared_device(&pdev->dev);
 	if (!hcp_dev->smmu_dev) {
 		dev_info(hcp_dev->dev,
 			"%s: failed to get hcp smmu device\n",
 			__func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_free;
 	}
 
 	if (dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(34)))
 		dev_info(&pdev->dev, "%s:No DMA available\n", __func__);
 
 	if (!pdev->dev.dma_parms) {
+		instance->owns_dma_parms = true;
 		pdev->dev.dma_parms =
 			devm_kzalloc(hcp_dev->dev, sizeof(*hcp_dev->dev->dma_parms), GFP_KERNEL);
 	}
@@ -2557,33 +2586,34 @@ static int mtk_hcp_probe(struct platform_device *pdev)
 				"rsc_daemon_notify_wq");
 			break;
 		default:
-			hcp_dev->daemon_notify_wq[i] = NULL;
-			break;
+			continue;
+		}
+		if (!hcp_dev->daemon_notify_wq[i]) {
+			ret = -ENOMEM;
+			goto err_free;
 		}
 	}
 	spin_lock_init(&hcp_dev->msglock);
 	init_waitqueue_head(&hcp_dev->msg_wq);
 	INIT_LIST_HEAD(&hcp_dev->msg_list);
-	msgs = devm_kzalloc(hcp_dev->dev, sizeof(*msgs) * MSG_NR, GFP_KERNEL);
+	instance->msgs = vzalloc(array_size(MSG_NR, sizeof(*instance->msgs)));
+	if (!instance->msgs) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
 	for (i = 0; i < MSG_NR; i++)
-		list_add_tail(&msgs[i].entry, &hcp_dev->msg_list);
+		list_add_tail(&instance->msgs[i].entry, &hcp_dev->msg_list);
 
 	/* init character device */
 
 	ret = alloc_chrdev_region(&hcp_dev->hcp_devno, 0, 1, HCP_DEVNAME);
 	if (ret < 0) {
 		dev_info(&pdev->dev, "alloc_chrdev_region failed err= %d", ret);
-		goto err_alloc;
+		goto err_free;
 	}
 
 	cdev_init(&hcp_dev->hcp_cdev, &hcp_fops);
 	hcp_dev->hcp_cdev.owner = THIS_MODULE;
-
-	ret = cdev_add(&hcp_dev->hcp_cdev, hcp_dev->hcp_devno, 1);
-	if (ret < 0) {
-		dev_info(&pdev->dev, "cdev_add fail  err= %d", ret);
-		goto err_add;
-	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 	hcp_dev->hcp_class = class_create("mtk_hcp_driver");
@@ -2594,7 +2624,7 @@ static int mtk_hcp_probe(struct platform_device *pdev)
 	if (IS_ERR(hcp_dev->hcp_class) == true) {
 		ret = (int)PTR_ERR(hcp_dev->hcp_class);
 		dev_info(&pdev->dev, "class create fail  err= %d", ret);
-		goto err_add;
+		goto err_region;
 	}
 
 	hcp_dev->hcp_device = device_create(hcp_dev->hcp_class, NULL,
@@ -2605,45 +2635,21 @@ static int mtk_hcp_probe(struct platform_device *pdev)
 		goto err_device;
 	}
 
-	hcp_aee_init(hcp_mtkdev);
-    if (hcp_dbg_enable()) {
-	dev_dbg(&pdev->dev, "hcp aee init done\n");
-	dev_dbg(&pdev->dev, "- X. hcp driver probe success.\n");
-    }
+	/* No open can observe a partially initialized pool. */
+	hcp_mtkdev = hcp_dev;
+	hcp_aee_init(hcp_dev);
+	ret = cdev_add(&hcp_dev->hcp_cdev, hcp_dev->hcp_devno, 1);
+	if (!ret)
+		return 0;
 
-#if HCP_RESERVED_MEM
-	/* allocate reserved memory */
-	/* allocate shared memory about ipi_param at probe, allocate others at streamon */
-		/* update size to be the same with dts */
-	/* mtk_hcp_reserve_mblock[IMG_MEM_FOR_HW_ID].start_virt = */
-	/* ioremap_wc(rmem_base_phys, rmem_size); */
-	/* mtk_hcp_reserve_mblock[IMG_MEM_FOR_HW_ID].start_phys = */
-	/* (phys_addr_t)rmem_base_phys; */
-	/* mtk_hcp_reserve_mblock[IMG_MEM_FOR_HW_ID].start_dma = */
-	/* (phys_addr_t)rmem_base_phys; */
-	/* mtk_hcp_reserve_mblock[IMG_MEM_FOR_HW_ID].size = rmem_size; */
-#endif
-    dev_info(&pdev->dev, "- E. hcp driver probe done.\n");
-
-	return 0;
-
+	hcp_aee_deinit(hcp_dev);
+	device_destroy(hcp_dev->hcp_class, hcp_dev->hcp_devno);
 err_device:
 	class_destroy(hcp_dev->hcp_class);
-err_add:
-	cdev_del(&hcp_dev->hcp_cdev);
-err_alloc:
+err_region:
 	unregister_chrdev_region(hcp_dev->hcp_devno, 1);
-	for (i = 0; i < MODULE_MAX_ID; i++) {
-		if (hcp_dev->daemon_notify_wq[i]) {
-			destroy_workqueue(hcp_dev->daemon_notify_wq[i]);
-			hcp_dev->daemon_notify_wq[i] = NULL;
-		}
-	}
-
-	devm_kfree(&pdev->dev, hcp_dev);
-
-	dev_info(&pdev->dev, "- X. hcp driver probe fail.\n");
-
+err_free:
+	hcp_free_instance(pdev, hcp_dev);
 	return ret;
 }
 
@@ -2655,35 +2661,14 @@ MODULE_DEVICE_TABLE(of, mtk_hcp_match);
 
 static int mtk_hcp_remove(struct platform_device *pdev)
 {
-
 	struct mtk_hcp *hcp_dev = platform_get_drvdata(pdev);
-	int i = 0;
-
-    if (hcp_dbg_enable())
-	dev_dbg(&pdev->dev, "- E. hcp driver remove.\n");
-
-	hcp_aee_deinit(hcp_dev);
-
-	for (i = 0; i < MODULE_MAX_ID; i++) {
-		if (hcp_dev->daemon_notify_wq[i]) {
-			flush_workqueue(hcp_dev->daemon_notify_wq[i]);
-			destroy_workqueue(hcp_dev->daemon_notify_wq[i]);
-			hcp_dev->daemon_notify_wq[i] = NULL;
-		}
-	}
-
-	if (hcp_dev->is_open == true) {
-		hcp_dev->is_open = false;
-        if (hcp_dbg_enable())
-		dev_dbg(&pdev->dev, "%s: opened device found\n", __func__);
-	}
-	devm_kfree(&pdev->dev, hcp_dev);
 
 	cdev_del(&hcp_dev->hcp_cdev);
+	device_destroy(hcp_dev->hcp_class, hcp_dev->hcp_devno);
+	class_destroy(hcp_dev->hcp_class);
 	unregister_chrdev_region(hcp_dev->hcp_devno, 1);
-
-    if (hcp_dbg_enable())
-	dev_dbg(&pdev->dev, "- X. hcp driver remove.\n");
+	hcp_aee_deinit(hcp_dev);
+	hcp_free_instance(pdev, hcp_dev);
 	return 0;
 }
 
@@ -2697,6 +2682,8 @@ static struct platform_driver mtk_hcp_driver = {
 	.remove = mtk_hcp_remove,
 	.driver = {
 		.name = HCP_DEVNAME,
+		/* Open file handles keep a raw pointer to this platform device. */
+		.suppress_bind_attrs = true,
 		.owner  = THIS_MODULE,
 		.of_match_table = mtk_hcp_match,
 	},

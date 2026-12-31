@@ -3,6 +3,12 @@
  * Copyright (c) 2022 MediaTek Inc.
  */
 #include <asm/arch_timer.h>
+#include <linux/device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include "gps_dl_procfs.h"
+
 #include "gps_each_device.h"
 #include "gps_each_link.h"
 #if GPS_DL_MOCK_HAL
@@ -194,13 +200,27 @@ static int gps_mcudl_each_device_open(struct inode *inode, struct file *filp)
 {
 	struct gps_mcudl_each_device *dev; /* device information */
 	int retval = -EBUSY;
+	unsigned int delay_ms = gps_dl_procfs_get_dev_open_delay();
+	static atomic_t signal_pending_count = ATOMIC_INIT(0);
 
 	dev = container_of(inode->i_cdev, struct gps_mcudl_each_device, cdev);
+	if (delay_ms)
+		msleep(delay_ms);
+	mutex_lock(&dev->open_lock);
+	gps_dl_dev_wake_lock_hold(true);
+	pm_stay_awake(dev->dev);
 	filp->private_data = dev; /* for other methods */
 
 	MDL_LOGXD(dev->index, "major = %d, minor = %d, pid = %d",
 		imajor(inode), iminor(inode), current->pid);
 
+	if (signal_pending(current)) {
+		atomic_inc(&signal_pending_count);
+		retval = -ERESTARTSYS;
+		goto _out;
+	}
+
+	atomic_set(&signal_pending_count, 0);
 	if (!dev->is_open) {
 		retval = gps_mcudl_each_link_open((enum gps_mcudl_xid)dev->index);
 		if (0 == retval) {
@@ -209,8 +229,17 @@ static int gps_mcudl_each_device_open(struct inode *inode, struct file *filp)
 		}
 	}
 
-	MDL_LOGXW(dev->index, "major = %d, minor = %d, pid = %d, retval=%d",
-		imajor(inode), iminor(inode), current->pid, retval);
+_out:
+	MDL_LOGXW(dev->index, "major = %d, minor = %d, pid = %d, retval=%d, sp_cnt=%d",
+		imajor(inode), iminor(inode), current->pid, retval,
+		atomic_read(&signal_pending_count));
+
+	pm_relax(dev->dev);
+	/* Global 17 gives the client a retry window after a failed open. */
+	if (retval)
+		pm_wakeup_event(dev->dev, 500);
+	gps_dl_dev_wake_lock_hold(false);
+	mutex_unlock(&dev->open_lock);
 	return retval;
 }
 
@@ -237,16 +266,29 @@ static int gps_mcudl_each_device_hw_resume(enum gps_mcudl_xid link_id)
 static int gps_mcudl_each_device_release(struct inode *inode, struct file *filp)
 {
 	struct gps_mcudl_each_device *dev;
+	static atomic_t signal_pending_count = ATOMIC_INIT(0);
 
 	dev = (struct gps_mcudl_each_device *)filp->private_data;
+	mutex_lock(&dev->open_lock);
+	gps_dl_dev_wake_lock_hold(true);
+	pm_stay_awake(dev->dev);
 	dev->is_open = false;
 
-	MDL_LOGXW(dev->index, "major = %d, minor = %d, pid = %d",
-		imajor(inode), iminor(inode), current->pid);
+	if (signal_pending(current))
+		atomic_inc(&signal_pending_count);
+	else
+		atomic_set(&signal_pending_count, 0);
+
+	MDL_LOGXW(dev->index, "major = %d, minor = %d, pid = %d, sp_cnt=%d",
+		imajor(inode), iminor(inode), current->pid,
+		atomic_read(&signal_pending_count));
 
 	gps_mcudl_each_link_close((enum gps_mcudl_xid)dev->index);
 	/*gps_each_link_rec_force_dump(dev->index);*/
 
+	pm_relax(dev->dev);
+	gps_dl_dev_wake_lock_hold(false);
+	mutex_unlock(&dev->open_lock);
 	return 0;
 }
 
@@ -571,18 +613,13 @@ int gps_mcudl_cdev_setup(struct gps_mcudl_each_device *dev, enum gps_mcudl_xid x
 	init_waitqueue_head(&dev->r_wq);
 	dev->i_len = 0;
 
+	mutex_init(&dev->open_lock);
 	dev->index = xid;
 	/* assert dev->xid == dev->cfg.xid */
 
 	cdev_init(&dev->cdev, &gps_mcudl_each_device_fops);
 	dev->cdev.owner = THIS_MODULE;
 	dev->cdev.ops = &gps_mcudl_each_device_fops;
-
-	result = cdev_add(&dev->cdev, dev->devno, 1);
-	if (result) {
-		MDL_LOGE("cdev_add error %d on xid %d", result, xid);
-		return result;
-	}
 
 	MDL_LOGD("class_create: %s, xid = %d", dev->cfg.dev_name, dev->cfg.xid);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
@@ -592,30 +629,50 @@ int gps_mcudl_cdev_setup(struct gps_mcudl_each_device *dev, enum gps_mcudl_xid x
 #endif
 	if (IS_ERR(dev->cls)) {
 		MDL_LOGE("class_create fail on %s", dev->cfg.dev_name);
-		return -1;
+		result = PTR_ERR(dev->cls);
+		dev->cls = NULL;
+		return result;
 	}
 
 	dev->dev = device_create(dev->cls, NULL, dev->devno, NULL, dev->cfg.dev_name);
 	if (IS_ERR(dev->dev)) {
 		MDL_LOGE("device_create fail on %s", dev->cfg.dev_name);
-		return -1;
+		result = PTR_ERR(dev->dev);
+		dev->dev = NULL;
+		goto destroy_class;
 	}
 
+	result = device_init_wakeup(dev->dev, true);
+	if (result)
+		goto destroy_device;
+
+	/* Publish only after the backing device is ready. */
+	result = cdev_add(&dev->cdev, dev->devno, 1);
+	if (result) {
+		MDL_LOGE("cdev_add error %d on xid %d", result, xid);
+		goto destroy_device;
+	}
 	return 0;
+
+destroy_device:
+	device_init_wakeup(dev->dev, false);
+	device_destroy(dev->cls, dev->devno);
+	dev->dev = NULL;
+destroy_class:
+	class_destroy(dev->cls);
+	dev->cls = NULL;
+	return result;
 }
 
 void gps_mcudl_cdev_cleanup(struct gps_mcudl_each_device *dev, enum gps_mcudl_xid xid)
 {
-	if (dev->dev) {
-		device_destroy(dev->cls, dev->devno);
-		dev->dev = NULL;
-	}
-
-	if (dev->cls) {
-		class_destroy(dev->cls);
-		dev->cls = NULL;
-	}
-
+	if (!dev->dev)
+		return;
 	cdev_del(&dev->cdev);
+	device_init_wakeup(dev->dev, false);
+	device_destroy(dev->cls, dev->devno);
+	dev->dev = NULL;
+	class_destroy(dev->cls);
+	dev->cls = NULL;
 }
 

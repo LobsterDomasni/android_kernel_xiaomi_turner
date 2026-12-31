@@ -17,6 +17,7 @@
 #include <linux/cdev.h>
 #include <linux/poll.h>
 #include <linux/suspend.h>
+#include <linux/ktime.h>
 
 #include <linux/io.h>
 #include <asm/io.h>
@@ -699,17 +700,39 @@ static DRIVER_ATTR(flag, 0644, driver_flag_read, driver_flag_set);
 #if GPS_DL_HAS_MCUDL
 static struct notifier_block gps_dl_pm_notifier;
 
+/* not including the time spent in suspend */
+static ktime_t gps_dl_ap_suspend_monotime;
+static ktime_t gps_dl_ap_resume_monotime;
+
+/* including the time spent in suspend */
+static ktime_t gps_dl_ap_suspend_boottime;
+static ktime_t gps_dl_ap_resume_boottime;
+
 static int gps_dl_pm_notifier_callback(struct notifier_block *nb,
 		unsigned long event, void *dummy)
 {
-	GDL_LOGI("GDLP: event = %lu", event);
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+		gps_dl_ap_suspend_monotime = ktime_get();
+		gps_dl_ap_suspend_boottime = ktime_get_boottime();
+		GDL_LOGI("GDLP: event = %lu: PM_SUSPEND_PREPARE, kt_ms=%lld, ktb_ms=%lld, d_ms=%lld",
+			event,
+			ktime_to_ms(gps_dl_ap_suspend_monotime),
+			ktime_to_ms(gps_dl_ap_suspend_boottime),
+			ktime_to_ms(ktime_sub(gps_dl_ap_suspend_boottime, gps_dl_ap_resume_boottime)));
 		break;
 	case PM_POST_SUSPEND:
+		gps_dl_ap_resume_monotime = ktime_get();
+		gps_dl_ap_resume_boottime = ktime_get_boottime();
+		GDL_LOGI("GDLP: event = %lu: PM_POST_SUSPEND, kt_ms=%lld, ktb_ms=%lld, d_ms=%lld",
+			event,
+			ktime_to_ms(gps_dl_ap_resume_monotime),
+			ktime_to_ms(gps_dl_ap_resume_boottime),
+			ktime_to_ms(ktime_sub(gps_dl_ap_resume_boottime, gps_dl_ap_suspend_boottime)));
 		gps_mcudl_ylink_on_ap_resume();
 		break;
 	default:
+		GDL_LOGI("GDLP: event = %lu", event);
 		break;
 	}
 	return NOTIFY_DONE;
@@ -751,21 +774,38 @@ int gps_dl_linux_plat_drv_unregister(void)
 }
 
 static struct wakeup_source *g_gps_dl_wake_lock_ptr;
+static struct wakeup_source *g_gps_dl_ctrld_wake_lock_ptr;
+static struct wakeup_source *gps_dev_ws;
+static DEFINE_MUTEX(gps_dev_ws_lock);
+static unsigned int gps_dev_users;
 const char c_gps_dl_wake_lock_name[] = "gpsdl_wakelock";
+const char c_gps_dl_ctrld_wake_lock_name[] = "gpsdl_kctrld";
 void gps_dl_wake_lock_init(void)
 {
 	GDL_LOGD_INI("");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 149)
 	g_gps_dl_wake_lock_ptr = wakeup_source_register(NULL, c_gps_dl_wake_lock_name);
+	g_gps_dl_ctrld_wake_lock_ptr = wakeup_source_register(NULL, c_gps_dl_ctrld_wake_lock_name);
+	gps_dev_ws = wakeup_source_register(NULL, "gpsdl_dev");
 #else
 	g_gps_dl_wake_lock_ptr = wakeup_source_register(c_gps_dl_wake_lock_name);
+	g_gps_dl_ctrld_wake_lock_ptr = wakeup_source_register(c_gps_dl_ctrld_wake_lock_name);
+	gps_dev_ws = wakeup_source_register("gpsdl_dev");
 #endif
 }
 
 void gps_dl_wake_lock_deinit(void)
 {
 	GDL_LOGD_INI("");
+	mutex_lock(&gps_dev_ws_lock);
+	wakeup_source_unregister(gps_dev_ws);
+	gps_dev_ws = NULL;
+	gps_dev_users = 0;
+	mutex_unlock(&gps_dev_ws_lock);
 	wakeup_source_unregister(g_gps_dl_wake_lock_ptr);
+	wakeup_source_unregister(g_gps_dl_ctrld_wake_lock_ptr);
+	g_gps_dl_ctrld_wake_lock_ptr = NULL;
+	g_gps_dl_wake_lock_ptr = NULL;
 }
 
 void gps_dl_wake_lock_hold(bool hold)
@@ -775,6 +815,32 @@ void gps_dl_wake_lock_hold(bool hold)
 		__pm_stay_awake(g_gps_dl_wake_lock_ptr);
 	else
 		__pm_relax(g_gps_dl_wake_lock_ptr);
+}
+
+/* Device nodes can open concurrently. Keep the shared source active
+ * until the last open or release has left its per-device wake section.
+ */
+void gps_dl_dev_wake_lock_hold(bool hold)
+{
+	mutex_lock(&gps_dev_ws_lock);
+	if (gps_dev_ws) {
+		if (hold) {
+			if (!gps_dev_users++)
+				__pm_stay_awake(gps_dev_ws);
+		} else if (gps_dev_users && !--gps_dev_users) {
+			__pm_relax(gps_dev_ws);
+		}
+	}
+	mutex_unlock(&gps_dev_ws_lock);
+}
+
+void gps_dl_ctrld_wake_lock_hold(bool hold)
+{
+	GDL_LOGD_ONF("hold = %d", hold);
+	if (hold)
+		__pm_stay_awake(g_gps_dl_ctrld_wake_lock_ptr);
+	else
+		__pm_relax(g_gps_dl_ctrld_wake_lock_ptr);
 }
 
 #endif /* GPS_DL_HAS_PLAT_DRV */
