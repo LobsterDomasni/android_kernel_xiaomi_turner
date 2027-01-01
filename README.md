@@ -4,11 +4,16 @@
 
 I’m rebuilding the kernel and vendor drivers for Xiaomi’s `turner` tablets to give custom kernel and ROM developers a source tree that stays close to the factory software. The tree combines a [pinned AOSP kernel](manifest/gki_pin.xml), MediaTek and Xiaomi driver sources, reconstructed components, device trees and build tools. [Source references](docs/sources.md)
 
-## Status
+## Ready for kernel and ROM development
 
-I’ve tested a mixed build on the Xiaomi Pad Mini running Global `OS4.0.3.0.XAOMIXM` (Android 17). It boots with the custom kernel and rebuilt drivers for touch, both cameras, Bluetooth and common audio. Some factory modules are still required. China firmware validation is pending.
+I’ve booted my reconstructed kernel on the Xiaomi Pad Mini with both Android 17 releases below. Both builds use 123 rebuilt modules in `vendor_boot` and still require some Xiaomi factory modules.
 
-This is a development preview. The [extended build profile](docs/global17.md#offline-rebuild) has only been checked offline as a complete set. The repository fetches the AOSP base separately and does not distribute flashable images or factory modules.
+| HyperOS 4 firmware | `vendor_dlkm` on the tested build |
+| --- | --- |
+| [Global OS4.0.3.0.XAOMIXM](docs/global17.md) | Eight rebuilt modules for touch, cameras, audio, Bluetooth and GPS |
+| [China OS4.0.3.0.XAOCNXM](docs/china17.md) | Original China modules |
+
+I publish the sources and build tools here. The AOSP base is fetched separately. The [extended driver set](docs/global17.md#offline-rebuild) has only been checked offline as a complete set. Flashable images and factory modules are not included.
 
 ## Run the host tests
 

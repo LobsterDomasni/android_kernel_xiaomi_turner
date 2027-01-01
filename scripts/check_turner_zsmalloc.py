@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Turner Global 17 allocator excluding one unreferenced stock export."""
+"""Check the Turner Android 17 allocator excluding one unreferenced stock export."""
 from pathlib import Path
 import argparse
 from hashlib import sha256
@@ -8,7 +8,10 @@ from verify_kmi_crc import read_ko_exports, read_ko_modversions
 
 MISSING = 'zs_huge_class_size_extent'
 START, END = 0x54c, 0x564  # KCFI word and five instructions in this stock image
-REFERENCE = '7ea811a967b7a54d2a7c6cdbb9549939d6691434334b78b84151f20be35cfc7b'
+REFERENCES = {
+    '7ea811a967b7a54d2a7c6cdbb9549939d6691434334b78b84151f20be35cfc7b',  # XAOMIXM
+    '7ab6fed7dcab3644404b04da9447e19e6c26898567e8b10bdbb844873874fffa',  # XAOCNXM
+}
 
 
 def require(ok, label):
@@ -38,7 +41,7 @@ def relocations(section, records):
 
 
 def verify(stock, built):
-    require(sha256(stock.read_bytes()).hexdigest() == REFERENCE, 'wrong reference')
+    require(sha256(stock.read_bytes()).hexdigest() in REFERENCES, 'wrong reference')
     a, b = inspect(stock), inspect(built)
     require(a.keys() == b.keys(), 'section inventory')
     names, crcs = read_ko_exports(stock)
